@@ -3,8 +3,14 @@ module MocosSimTemporalAdjustment
 using Random
 using Serialization
 using Statistics
+using CodecZlib
+using JSON
+using JLD2
+using TOML
 
-export Parameter, SearchOptions, Candidate, temporal_search, load_checkpoint
+export Parameter, TemporalParameter, TemporalControls, SearchOptions, ExecutionOptions, Candidate, temporal_search, load_checkpoint,
+       day_horizons, LauncherConfig, MetricTarget, LauncherEvaluator,
+       load_observations, score_daily, render_candidate, fit_launcher, load_fit_config, validate_launcher
 
 """A bounded simulation parameter. `scale` is `:linear` or `:log`."""
 struct Parameter
@@ -13,7 +19,8 @@ struct Parameter
     upper::Float64
     scale::Symbol
     function Parameter(name::Symbol, lower::Real, upper::Real; scale::Symbol=:linear)
-        0 <= lower < upper || throw(ArgumentError("expected 0 <= lower < upper"))
+        isfinite(lower) && isfinite(upper) && 0 <= lower < upper ||
+            throw(ArgumentError("expected finite 0 <= lower < upper"))
         scale in (:linear, :log) || throw(ArgumentError("scale must be :linear or :log"))
         scale == :log && lower == 0 && throw(ArgumentError("a log-scaled lower bound must be positive"))
         new(name, Float64(lower), Float64(upper), scale)
@@ -26,6 +33,9 @@ Base.@kwdef struct SearchOptions
     trials_per_survivor::Int = 8
     random_starts::Int = 48
     repetitions::Int = 1
+    max_rounds_per_horizon::Int = 1
+    score_tolerance::Union{Nothing,Float64} = nothing
+    require_tolerance::Bool = true
     initial_radius::Float64 = 0.20
     radius_decay::Float64 = 0.75
     min_separation::Float64 = 0.03
@@ -33,7 +43,17 @@ Base.@kwdef struct SearchOptions
     checkpoint_dir::String = "checkpoints"
 end
 
-"""One evaluated parameter set. Lower scores are better."""
+"""Day prefixes, including `end_day` even when the increment does not divide it."""
+function day_horizons(; start_day::Int=14, step_days::Int=14, end_day::Int=84)
+    0 < start_day <= end_day || throw(ArgumentError("expected 0 < start_day <= end_day"))
+    step_days > 0 || throw(ArgumentError("step_days must be positive"))
+    days = collect(start_day:step_days:end_day)
+    last(days) == end_day || push!(days, end_day)
+    days
+end
+
+"""One evaluated parameter set. `score` includes temporal regularization;
+`replicate_scores` retain the data-only losses, with `Inf` for failures."""
 struct Candidate
     values::Dict{Symbol,Float64}
     score::Float64
@@ -44,12 +64,22 @@ end
 function _validate(parameters, options)
     isempty(parameters) && throw(ArgumentError("at least one parameter is required"))
     isempty(options.horizons) && throw(ArgumentError("at least one horizon is required"))
-    issorted(options.horizons) && all(>(0), options.horizons) ||
-        throw(ArgumentError("horizons must be positive and sorted"))
+    issorted(options.horizons) && all(>(0), options.horizons) &&
+        allunique(options.horizons) ||
+        throw(ArgumentError("horizons must be positive and strictly increasing"))
+    allunique(p.name for p in parameters) || throw(ArgumentError("parameter names must be unique"))
     options.survivors > 0 || throw(ArgumentError("survivors must be positive"))
     options.trials_per_survivor >= 0 || throw(ArgumentError("trials_per_survivor cannot be negative"))
     options.random_starts > 0 || throw(ArgumentError("random_starts must be positive"))
     options.repetitions > 0 || throw(ArgumentError("repetitions must be positive"))
+    options.max_rounds_per_horizon > 0 || throw(ArgumentError("max_rounds_per_horizon must be positive"))
+    options.score_tolerance === nothing ||
+        (isfinite(options.score_tolerance) && options.score_tolerance >= 0) ||
+        throw(ArgumentError("score_tolerance must be finite and nonnegative"))
+    isfinite(options.initial_radius) && options.initial_radius > 0 ||
+        throw(ArgumentError("initial_radius must be finite and positive"))
+    isfinite(options.min_separation) && options.min_separation >= 0 ||
+        throw(ArgumentError("min_separation must be finite and nonnegative"))
     0 < options.radius_decay <= 1 || throw(ArgumentError("radius_decay must be in (0, 1]"))
 end
 
@@ -70,14 +100,22 @@ function _mutate(rng, values, parameters, radius)
          for p in parameters)
 end
 
-function _evaluate(evaluator, values, horizon, repetitions, rng)
+include("temporal.jl")
+
+function _evaluate(evaluator, values, horizon, seeds; on_replicate=score -> nothing,
+                   penalty::Real=0, min_successful_replicates::Int=length(seeds))
     scores = Float64[]
-    for _ in 1:repetitions
-        score = Float64(evaluator(copy(values), horizon, rand(rng, 1:typemax(Int))))
-        isfinite(score) && push!(scores, score)
+    for seed in seeds
+        score = Float64(evaluator(copy(values), horizon, seed))
+        push!(scores, isfinite(score) ? score : Inf)
+        on_replicate(last(scores))
     end
-    Candidate(copy(values), isempty(scores) ? Inf : median(scores), horizon, scores)
+    successful = filter(isfinite, scores)
+    score = length(successful) >= min_successful_replicates ? median(successful) + penalty : Inf
+    Candidate(copy(values), score, horizon, scores)
 end
+
+include("execution.jl")
 
 function _distance(a, b, parameters)
     sqrt(sum((_unit(p, a[p.name]) - _unit(p, b[p.name]))^2 for p in parameters))
@@ -92,39 +130,74 @@ function _select(candidates, n, separation, parameters)
     end
     # Diversity is a preference, not a reason to return fewer than requested.
     for candidate in sort(candidates; by=c -> c.score)
+        length(selected) >= min(n, length(candidates)) && break
         candidate in selected || push!(selected, candidate)
-        length(selected) == min(n, length(candidates)) && break
     end
-    selected
+    sort!(selected; by=c -> c.score)
 end
 
 function _save_checkpoint(path, state)
-    mkpath(dirname(path))
-    temporary = path * ".tmp"
-    open(temporary, "w") do io
+    path = abspath(path)
+    directory = mkpath(dirname(path))
+    mktemp(directory) do temporary, io
         serialize(io, state)
+        close(io)
+        Base.Filesystem.rename(temporary, path)
     end
-    mv(temporary, path; force=true)
 end
 
 """Load a stage checkpoint produced by [`temporal_search`](@ref)."""
 load_checkpoint(path::AbstractString) = open(deserialize, path)
 
+# Adapters may provide actionable diagnostics without coupling the search to their I/O.
+_evaluation_failure_hint(evaluator, horizon) = ""
+_cancel_evaluations(evaluator) = nothing
+
 """
-    temporal_search(evaluator, parameters; options=SearchOptions(), initial=[])
+    temporal_search(evaluator, parameters; options=SearchOptions(), initial=[],
+                    resume_from=nothing, warm_start_from=nothing,
+                    temporal=TemporalParameter[], temporal_controls=TemporalControls(),
+                    execution=ExecutionOptions(), min_successful_replicates=nothing)
 
 Fit progressively longer prefixes of a time series. `evaluator(values, horizon, seed)`
 must run the simulator and return a finite loss (lower is better). At each horizon,
 the prior stage's survivors are re-scored, locally perturbed, and combined with
-fresh random candidates. Replicate scores are combined by their median.
+fresh random candidates. Repeat up to `max_rounds_per_horizon` rounds, stopping
+early when the best score reaches `score_tolerance` (when configured). If a
+mandatory tolerance is missed, save the stage and stop before the next horizon.
+A candidate needs a strict majority of finite replicates by default; pass
+`min_successful_replicates` to change this. The candidate score is the median
+finite loss plus temporal regularization. If no candidate qualifies after the
+last round, save the stage and stop. Temporal step limits
+constrain only the active interval against each survivor's preceding interval.
 
 Every completed stage is atomically serialized before the next stage begins. The
-return value is the final stage's ranked survivor vector.
+return value is the final stage's ranked survivor vector. `resume_from` restores
+the optimizer RNG, radius and minimum replicate count after an accepted stage;
+search options (except the checkpoint directory) and parameter definitions must match.
+`execution.max_workers` bounds concurrent candidate evaluations and may change
+on resume. Proposal RNG generation and result ordering do not depend on scheduling.
 """
 function temporal_search(evaluator, parameters::Vector{Parameter};
                          options::SearchOptions=SearchOptions(),
-                         initial::Vector{Dict{Symbol,Float64}}=Dict{Symbol,Float64}[])
+                         initial::Vector{Dict{Symbol,Float64}}=Dict{Symbol,Float64}[],
+                         resume_from::Union{Nothing,AbstractString}=nothing,
+                         warm_start_from::Union{Nothing,AbstractString}=nothing,
+                         temporal::Vector{TemporalParameter}=TemporalParameter[],
+                         temporal_controls::TemporalControls=TemporalControls(),
+                         execution::ExecutionOptions=ExecutionOptions(),
+                         min_successful_replicates::Union{Nothing,Int}=nothing)
+    resume_from !== nothing && warm_start_from !== nothing &&
+        throw(ArgumentError("resume_from and warm_start_from are mutually exclusive"))
+    isempty(temporal) && (temporal_controls.max_step !== nothing ||
+        temporal_controls.smoothness_weight>0 || temporal_controls.reversal_weight>0) &&
+        throw(ArgumentError("temporal constraints require temporal parameters"))
+    isempty(temporal) || all(p -> p in parameters, _temporal_parameters(temporal)) ||
+        throw(ArgumentError("parameters must include all expanded temporal entries"))
     _validate(parameters, options)
+    minimum_successes = something(min_successful_replicates, options.repetitions ÷ 2 + 1)
+    1 <= minimum_successes <= options.repetitions ||
+        throw(ArgumentError("min_successful_replicates must be between 1 and repetitions"))
     for guess in initial, parameter in parameters
         haskey(guess, parameter.name) ||
             throw(ArgumentError("initial guess is missing $(parameter.name)"))
@@ -134,33 +207,140 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
     rng = MersenneTwister(options.seed)
     parents = copy(initial)
     radius = options.initial_radius
-
-    for (stage, horizon) in enumerate(options.horizons)
-        proposals = Dict{Symbol,Float64}[]
-        append!(proposals, parents)
-        random_count = stage == 1 ? options.random_starts : max(1, options.random_starts ÷ 4)
-        append!(proposals, (_random_values(rng, parameters) for _ in 1:random_count))
-        if stage > 1
-            for parent in parents, _ in 1:options.trials_per_survivor
-                push!(proposals, _mutate(rng, parent, parameters, radius))
-            end
+    first_stage = 1
+    survivors = Candidate[]
+    checkpoint_path = resume_from === nothing ? warm_start_from : resume_from
+    if checkpoint_path !== nothing
+        isempty(initial) || throw(ArgumentError("initial and a checkpoint start are mutually exclusive"))
+        saved = load_checkpoint(checkpoint_path)
+        hasproperty(saved, :schema_version) && saved.schema_version == 1 ||
+            throw(ArgumentError("checkpoint does not support exact resume"))
+        if warm_start_from === nothing
+            minimum_successes = get(saved, :min_successful_replicates, saved.options.repetitions)
+            (min_successful_replicates === nothing || min_successful_replicates == minimum_successes) ||
+                throw(ArgumentError("resume minimum successful replicate count differs"))
+            _check_temporal_interval_policy(saved,temporal,options.horizons)
+            isequal(saved.parameters, parameters) || throw(ArgumentError("resume parameters differ; use warm_start_from to add temporal vectors"))
+            isequal(get(saved, :temporal, TemporalParameter[]), temporal) ||
+                throw(ArgumentError("resume temporal definitions differ"))
+            isequal(get(saved,:temporal_controls,TemporalControls()),temporal_controls) ||
+                throw(ArgumentError("resume temporal constraints differ; use warm_start_from for a changed experiment"))
+        else
+            !isempty(temporal) || throw(ArgumentError("warm start requires temporal vectors"))
+            previous_temporal = get(saved,:temporal,TemporalParameter[])
+            isempty(previous_temporal) || isequal(previous_temporal,temporal) ||
+                throw(ArgumentError("warm start temporal definitions differ"))
+            temporal_names = Set(p.name for p in _temporal_parameters(temporal))
+            old_scalars = [p for p in saved.parameters if !(p.name in temporal_names)]
+            new_scalars = [p for p in parameters if !(p.name in temporal_names)]
+            [(p.name,p.scale) for p in old_scalars] == [(p.name,p.scale) for p in new_scalars] ||
+                throw(ArgumentError("warm start scalar names/scales differ"))
         end
-
-        candidates = [_evaluate(evaluator, values, horizon, options.repetitions, rng)
-                      for values in proposals]
-        survivors = _select(candidates, options.survivors,
-                            options.min_separation, parameters)
-        state = (stage=stage, horizon=horizon, radius=radius,
-                 survivors=survivors, options=options, parameters=parameters)
-        _save_checkpoint(joinpath(options.checkpoint_dir,
-                                  "stage_$(lpad(stage, 3, '0'))_day_$(horizon).jls"), state)
-        parents = [copy(candidate.values) for candidate in survivors]
-        radius = max(radius * options.radius_decay, 1e-4)
+        if warm_start_from !== nothing
+            length(options.horizons) >= saved.stage &&
+                options.horizons[1:saved.stage] == saved.options.horizons[1:saved.stage] ||
+                throw(ArgumentError("warm start must preserve the completed horizon prefix"))
+        end
+        all(isequal(getfield(saved.options, k), getfield(options, k))
+            for k in fieldnames(SearchOptions)
+            if k != :checkpoint_dir && !(warm_start_from !== nothing &&
+                k in (:horizons,:repetitions,:score_tolerance))) ||
+            throw(ArgumentError("resume search options differ"))
+        saved.accepted || warm_start_from !== nothing ||
+            throw(ArgumentError("cannot resume past an unaccepted stage"))
+        rng = deepcopy(saved.rng)
+        parents = [copy(c.values) for c in saved.survivors]
+        if warm_start_from !== nothing
+            parents = [merge(_temporal_defaults(temporal), parent) for parent in parents]
+            # A warm start may tighten scalar bounds; preserve temporal history.
+            scalar_names = Set(p.name for p in new_scalars)
+            clipped = 0
+            for parent in parents, p in parameters
+                p.name in scalar_names || continue
+                value = clamp(parent[p.name],p.lower,p.upper)
+                clipped += value != parent[p.name]
+                parent[p.name] = value
+            end
+            execution.progress && println(stderr,"Warm start: scalar values clipped to new bounds=$clipped")
+        end
+        # A changed experiment may retry a failed stage; it must not skip it.
+        radius = saved.accepted ? saved.next_radius : saved.radius
+        first_stage = saved.stage + (saved.accepted ? 1 : 0)
+        warm_start_from !== nothing && !saved.accepted && execution.progress &&
+            println(stderr,"Warm start: retrying unaccepted horizon ",saved.horizon)
+        survivors = saved.survivors
+        warm_start_from !== nothing && first_stage > length(options.horizons) &&
+            throw(ArgumentError("warm start needs at least one remaining horizon"))
     end
 
-    state = load_checkpoint(joinpath(options.checkpoint_dir,
-        "stage_$(lpad(length(options.horizons), 3, '0'))_day_$(last(options.horizons)).jls"))
-    state.survivors
+    for (stage, horizon) in enumerate(options.horizons)
+        stage < first_stage && continue
+        active_parameters = _active_parameters(parameters, temporal, horizon)
+        parents = [_constrain_temporal!(copy(parent),temporal,horizon,temporal_controls) for parent in parents]
+        # Paired seeds make comparisons fair across candidates and refinement rounds.
+        seeds = rand(rng, 1:typemax(Int32), options.repetitions)
+        rounds = 0
+        round_evaluations = Vector{Candidate}[]
+        survivors = Candidate[]
+        for round in 1:options.max_rounds_per_horizon
+            rounds = round
+            proposals = Dict{Symbol,Float64}[]
+            append!(proposals, parents)
+            random_count = stage == 1 && round == 1 ? options.random_starts : max(1, options.random_starts ÷ 4)
+            append!(proposals, (_random_proposal(rng, active_parameters, temporal, parents;
+                horizon=horizon,controls=temporal_controls) for _ in 1:random_count))
+            if stage > 1 || round > 1
+                for parent in parents, _ in 1:options.trials_per_survivor
+                    push!(proposals, _mutate_proposal(rng, parent, active_parameters, radius, temporal;
+                        horizon=horizon,controls=temporal_controls))
+                end
+            end
+            execution.progress && _report_temporal_proposals(stderr, temporal, proposals,
+                horizon, round, length(parents), random_count)
+            candidates = _evaluate_candidates(evaluator, proposals, horizon, seeds, execution;
+                round=round, max_rounds=options.max_rounds_per_horizon,
+                min_successful_replicates=minimum_successes,
+                regularizer=(v,h)->_temporal_penalty(v,temporal,h,temporal_controls).total)
+            push!(round_evaluations, candidates)
+            eligible = filter(c -> isfinite(c.score), candidates)
+            isempty(eligible) && continue
+            survivors = _select(eligible, options.survivors, options.min_separation, active_parameters)
+            parents = [copy(candidate.values) for candidate in survivors]
+            options.score_tolerance !== nothing &&
+                first(survivors).score <= options.score_tolerance && break
+        end
+        met = !isempty(survivors) &&
+            (options.score_tolerance === nothing || first(survivors).score <= options.score_tolerance)
+        accepted = !isempty(survivors) && (met || !options.require_tolerance)
+        next_radius = max(radius * options.radius_decay, 1e-4)
+        state = (schema_version=1, stage=stage, horizon=horizon, radius=radius,
+                 next_radius=next_radius, rng=deepcopy(rng), rounds=rounds,
+                 replicate_seeds=seeds, tolerance_met=met, accepted=accepted,
+                 min_successful_replicates=minimum_successes, round_evaluations=round_evaluations,
+                 survivors=survivors, options=options, parameters=parameters)
+        isempty(temporal) || (state = merge(state, (temporal=temporal,temporal_controls=temporal_controls,
+            temporal_interval_policy=TEMPORAL_INTERVAL_POLICY)))
+        warm_start_from === nothing || (state = merge(state, (warm_start_from=abspath(warm_start_from),)))
+        _save_checkpoint(joinpath(options.checkpoint_dir,
+                                  "stage_$(lpad(stage, 3, '0'))_day_$(horizon).jls"), state)
+        if !accepted
+            if isempty(survivors)
+                options.score_tolerance !== nothing && options.require_tolerance || return survivors
+                error("All candidate evaluations failed at day $horizon; checkpoint saved. " *
+                      "No candidate met the minimum successful replicate count." *
+                      _evaluation_failure_hint(evaluator, horizon))
+            end
+            error("Score tolerance $(options.score_tolerance) not reached at day $horizon " *
+                  "after $rounds rounds (best=$(first(survivors).score)); checkpoint saved")
+        end
+        radius = next_radius
+    end
+
+    survivors
 end
+
+include("launcher.jl")
+include("fit_config.jl")
+include("validation.jl")
 
 end
