@@ -30,7 +30,8 @@ function load_fit_config(path::AbstractString)
     haskey(launcher, "output_dir") || (launcher["output_dir"] = joinpath(base, "runs", "launcher"))
     config = LauncherConfig(; (Symbol(k) => v for (k,v) in launcher)...)
     search = copy(get(raw, "search", Dict{String,Any}()))
-    _reject_unknown(search, vcat(collect(String.(fieldnames(SearchOptions))), ["start_day", "step_days", "end_day"]), "search")
+    _reject_unknown(search, vcat(collect(String.(fieldnames(SearchOptions))),
+        ["start_day", "step_days", "end_day", "min_successful_replicates"]), "search")
     if haskey(search, "horizons")
         any(haskey(search, k) for k in ("start_day", "step_days", "end_day")) &&
             throw(ArgumentError("use horizons OR start_day/step_days/end_day"))
@@ -40,7 +41,12 @@ function load_fit_config(path::AbstractString)
     end
     search["checkpoint_dir"] = haskey(search, "checkpoint_dir") ?
         _config_path(base, search["checkpoint_dir"]) : joinpath(config.output_dir, "checkpoints")
+    min_successful_replicates = pop!(search, "min_successful_replicates", nothing)
     options = SearchOptions(; (Symbol(k) => v for (k,v) in search)...)
+    if min_successful_replicates !== nothing
+        min_successful_replicates isa Int && 1 <= min_successful_replicates <= options.repetitions ||
+            throw(ArgumentError("search.min_successful_replicates must be an integer between 1 and repetitions"))
+    end
     execution_config = copy(get(raw, "execution", Dict{String,Any}()))
     if haskey(execution_config, "batch_size")
         haskey(execution_config, "max_workers") &&
@@ -107,6 +113,7 @@ function load_fit_config(path::AbstractString)
             throw(ArgumentError("$(target.name) has no usable observations at the first horizon"))
     end
     (evaluator=evaluator, parameters=parameters, options=options, execution=execution,
+     min_successful_replicates=min_successful_replicates,
      temporal=temporal,temporal_controls=temporal_controls)
 end
 
@@ -124,29 +131,37 @@ function fit_launcher(path::AbstractString; resume_from::Union{Nothing,AbstractS
         isempty(fit.temporal) || println(stderr,"Temporal constraints: ",fit.temporal_controls)
         isempty(fit.temporal) || println(stderr,"Temporal interval policy: ",TEMPORAL_INTERVAL_POLICY)
     end
+    minimum_successes = fit.min_successful_replicates
+    if resume_from === nothing
+        minimum_successes = something(minimum_successes, fit.options.repetitions)
+    end
     finalists = temporal_search(fit.evaluator, fit.parameters; options=fit.options,
                                resume_from=resume_from, warm_start_from=warm_start_from,
                                temporal=fit.temporal,temporal_controls=fit.temporal_controls,
-                               execution=fit.execution)
+                               execution=fit.execution, min_successful_replicates=minimum_successes)
+    isempty(finalists) && error("No candidate met the minimum successful replicate count. " *
+                               "See checkpoints in $(fit.options.checkpoint_dir).")
     best = first(finalists)
     isfinite(best.score) || error("All final candidates failed." *
                                  _evaluation_failure_hint(fit.evaluator, best.horizon))
     stage_path = joinpath(fit.options.checkpoint_dir,
         "stage_$(lpad(length(fit.options.horizons), 3, '0'))_day_$(best.horizon).jls")
     checkpoint = resume_from !== nothing && !isfile(stage_path) ? load_checkpoint(resume_from) : load_checkpoint(stage_path)
-    candidate = render_candidate(fit.evaluator, best.values, best.horizon, first(checkpoint.replicate_seeds))
+    best_config_seed = checkpoint.replicate_seeds[findfirst(isfinite, best.replicate_scores)]
+    candidate = render_candidate(fit.evaluator, best.values, best.horizon, best_config_seed)
     mkpath(fit.evaluator.config.output_dir)
     _write_json(joinpath(fit.evaluator.config.output_dir, "best_config.json"), candidate)
     _write_json(joinpath(fit.evaluator.config.output_dir, "fit_result.json"),
         Dict("score" => best.score, "horizon" => best.horizon,
-             "data_score" => median(best.replicate_scores),
+             "data_score" => median(filter(isfinite, best.replicate_scores)),
              "temporal_regularization" => Dict(String(k)=>v for (k,v) in
                  pairs(_temporal_penalty(best.values,fit.temporal,best.horizon,fit.temporal_controls))),
              "values" => Dict(String(k) => v for (k,v) in best.values),
-             "replicate_scores" => best.replicate_scores,
+             "replicate_scores" => [isfinite(score) ? score : nothing for score in best.replicate_scores],
              "replicate_seeds" => checkpoint.replicate_seeds,
+             "min_successful_replicates" => get(checkpoint, :min_successful_replicates, fit.options.repetitions),
              "tolerance_met" => checkpoint.tolerance_met,
              "score_tolerance" => fit.options.score_tolerance,
-             "best_config_seed" => first(checkpoint.replicate_seeds)))
+             "best_config_seed" => best_config_seed))
     finalists
 end

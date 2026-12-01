@@ -1,5 +1,6 @@
 using JSON
 using JLD2
+using Random
 using TOML
 
 const MTA = MocosSimTemporalAdjustment
@@ -20,6 +21,11 @@ const MTA = MocosSimTemporalAdjustment
     candidate = MTA._evaluate((args...) -> popfirst!(scores), Dict(:x=>0.5), 2, [1,2,3])
     @test isinf(candidate.score)
     @test candidate.replicate_scores == [0.1, Inf, 0.2]
+    allowed_scores = [0.1, NaN, 0.3]
+    partial = MTA._evaluate((args...) -> popfirst!(allowed_scores), Dict(:x=>0.5), 2,
+                            [1,2,3]; min_successful_replicates=2, penalty=0.1)
+    @test partial.score ≈ 0.3
+    @test partial.replicate_scores == [0.1, Inf, 0.3]
     mktempdir() do directory
         options = SearchOptions(horizons=[2], random_starts=1, survivors=1,
             max_rounds_per_horizon=3, score_tolerance=0.2, checkpoint_dir=directory)
@@ -103,6 +109,7 @@ using JSON, JLD2
 config = JSON.parsefile(ARGS[1])
 started = time()
 sleep(Float64(get(config, "fixture_pause", 0.0)))
+config["params_seed"] == get(config, "fixture_failed_seed", nothing) && exit(3)
 mode = get(config, "fixture_mode", "ok")
 mode == "timeout" && sleep(30)
 mode == "exit" && (println(stderr, "fixture launcher dependency error"); exit(3))
@@ -201,6 +208,21 @@ end
         result = fit_launcher(profile_path)
         @test isfinite(first(result).score)
         @test isfile(joinpath(loaded.evaluator.config.output_dir, "best_config.json"))
+
+        paired_seeds = rand(MersenneTwister(1), 1:typemax(Int32), 3)
+        seed["fixture_failed_seed"] = first(paired_seeds)
+        MTA._write_json(seed_path, seed)
+        profile["search"]["repetitions"] = 3
+        profile["search"]["min_successful_replicates"] = 2
+        open(io -> TOML.print(io, profile), profile_path, "w")
+        @test isfinite(first(fit_launcher(profile_path)).score)
+        report = JSON.parsefile(joinpath(loaded.evaluator.config.output_dir, "fit_result.json"))
+        @test report["replicate_scores"][1] === nothing
+        @test report["data_score"] ≈ report["replicate_scores"][2]
+        @test report["best_config_seed"] == paired_seeds[2]
+        rendered = JSON.parsefile(joinpath(loaded.evaluator.config.output_dir, "best_config.json"))
+        @test rendered["params_seed"] == paired_seeds[2]
+
         profile["search"]["tolerance"] = 0.1
         open(io -> TOML.print(io, profile), profile_path, "w")
         @test_throws ArgumentError load_fit_config(profile_path)

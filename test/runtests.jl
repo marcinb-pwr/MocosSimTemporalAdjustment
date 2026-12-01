@@ -35,11 +35,39 @@ include("validation.jl")
 
 @testset "validation and failed simulations" begin
     @test_throws ArgumentError Parameter(:bad, 0, 1; scale=:log)
-    options = SearchOptions(horizons=[2], survivors=1, random_starts=2,
+    options = SearchOptions(horizons=[2, 4], survivors=1, random_starts=2,
                             repetitions=1, checkpoint_dir=mktempdir())
     result = temporal_search((args...) -> NaN, [Parameter(:x, 0, 1)]; options=options)
-    @test isinf(only(result).score)
+    @test isempty(result)
+    checkpoint = load_checkpoint(joinpath(options.checkpoint_dir, "stage_001_day_2.jls"))
+    @test !checkpoint.accepted
+    @test all(c -> c.replicate_scores == [Inf], only(checkpoint.round_evaluations))
+    @test !isfile(joinpath(options.checkpoint_dir, "stage_002_day_4.jls"))
     @test_throws ArgumentError temporal_search((args...) -> 0,
         [Parameter(:x, 0, 1)]; options=options,
         initial=[Dict(:x => 2.0)])
+end
+
+@testset "replicate audit and resume policy" begin
+    mktempdir() do directory
+        parameters = [Parameter(:x, 0, 1)]
+        options = SearchOptions(horizons=[2, 4], random_starts=1, survivors=2,
+            repetitions=3, max_rounds_per_horizon=2, trials_per_survivor=0,
+            checkpoint_dir=directory)
+        initial = [Dict(:x => 0.0)]
+        evaluator = (v, h, s) -> v[:x] == 0 ? NaN : (v[:x] + s % 3)
+        full = temporal_search(evaluator, parameters; options, initial, min_successful_replicates=1)
+        path = joinpath(directory, "stage_001_day_2.jls")
+        checkpoint = load_checkpoint(path)
+        @test checkpoint.min_successful_replicates == 1
+        @test length(checkpoint.round_evaluations) == 2
+        @test first(first(checkpoint.round_evaluations)).replicate_scores == fill(Inf, 3)
+        @test all(c.replicate_scores == [evaluator(c.values, 2, seed) for seed in checkpoint.replicate_seeds]
+                  for round in checkpoint.round_evaluations for c in round if isfinite(c.score))
+        resumed = temporal_search(evaluator, parameters; options, resume_from=path)
+        @test getfield.(resumed, :values) == getfield.(full, :values)
+        @test getfield.(resumed, :replicate_scores) == getfield.(full, :replicate_scores)
+        @test_throws ArgumentError temporal_search(evaluator, parameters;
+            options, resume_from=path, min_successful_replicates=2)
+    end
 end

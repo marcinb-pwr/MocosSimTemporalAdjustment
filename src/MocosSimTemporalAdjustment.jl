@@ -53,7 +53,7 @@ function day_horizons(; start_day::Int=14, step_days::Int=14, end_day::Int=84)
 end
 
 """One evaluated parameter set. `score` includes temporal regularization;
-`replicate_scores` retain the data-only losses. Lower scores are better."""
+`replicate_scores` retain the data-only losses, with `Inf` for failures."""
 struct Candidate
     values::Dict{Symbol,Float64}
     score::Float64
@@ -102,15 +102,17 @@ end
 
 include("temporal.jl")
 
-function _evaluate(evaluator, values, horizon, seeds; on_replicate=score -> nothing, penalty::Real=0)
+function _evaluate(evaluator, values, horizon, seeds; on_replicate=score -> nothing,
+                   penalty::Real=0, min_successful_replicates::Int=length(seeds))
     scores = Float64[]
     for seed in seeds
         score = Float64(evaluator(copy(values), horizon, seed))
         push!(scores, isfinite(score) ? score : Inf)
         on_replicate(last(scores))
     end
-    # A failed replicate cannot make an unreliable parameter set look better.
-    Candidate(copy(values), all(isfinite, scores) ? median(scores)+penalty : Inf, horizon, scores)
+    successful = filter(isfinite, scores)
+    score = length(successful) >= min_successful_replicates ? median(successful) + penalty : Inf
+    Candidate(copy(values), score, horizon, scores)
 end
 
 include("execution.jl")
@@ -135,12 +137,13 @@ function _select(candidates, n, separation, parameters)
 end
 
 function _save_checkpoint(path, state)
-    mkpath(dirname(path))
-    temporary = path * ".tmp"
-    open(temporary, "w") do io
+    path = abspath(path)
+    directory = mkpath(dirname(path))
+    mktemp(directory) do temporary, io
         serialize(io, state)
+        close(io)
+        Base.Filesystem.rename(temporary, path)
     end
-    mv(temporary, path; force=true)
 end
 
 """Load a stage checkpoint produced by [`temporal_search`](@ref)."""
@@ -154,7 +157,7 @@ _cancel_evaluations(evaluator) = nothing
     temporal_search(evaluator, parameters; options=SearchOptions(), initial=[],
                     resume_from=nothing, warm_start_from=nothing,
                     temporal=TemporalParameter[], temporal_controls=TemporalControls(),
-                    execution=ExecutionOptions())
+                    execution=ExecutionOptions(), min_successful_replicates=nothing)
 
 Fit progressively longer prefixes of a time series. `evaluator(values, horizon, seed)`
 must run the simulator and return a finite loss (lower is better). At each horizon,
@@ -162,14 +165,16 @@ the prior stage's survivors are re-scored, locally perturbed, and combined with
 fresh random candidates. Repeat up to `max_rounds_per_horizon` rounds, stopping
 early when the best score reaches `score_tolerance` (when configured). If a
 mandatory tolerance is missed, save the stage and stop before the next horizon.
-All replicates must be finite. The candidate score is their median plus temporal
-regularization; stored replicate scores remain data-only. Temporal step limits
+A candidate needs a strict majority of finite replicates by default; pass
+`min_successful_replicates` to change this. The candidate score is the median
+finite loss plus temporal regularization. If no candidate qualifies after the
+last round, save the stage and stop. Temporal step limits
 constrain only the active interval against each survivor's preceding interval.
 
 Every completed stage is atomically serialized before the next stage begins. The
 return value is the final stage's ranked survivor vector. `resume_from` restores
-the optimizer RNG and radius after an accepted stage; search options (except
-the checkpoint directory) and parameter definitions must match.
+the optimizer RNG, radius and minimum replicate count after an accepted stage;
+search options (except the checkpoint directory) and parameter definitions must match.
 `execution.max_workers` bounds concurrent candidate evaluations and may change
 on resume. Proposal RNG generation and result ordering do not depend on scheduling.
 """
@@ -180,7 +185,8 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
                          warm_start_from::Union{Nothing,AbstractString}=nothing,
                          temporal::Vector{TemporalParameter}=TemporalParameter[],
                          temporal_controls::TemporalControls=TemporalControls(),
-                         execution::ExecutionOptions=ExecutionOptions())
+                         execution::ExecutionOptions=ExecutionOptions(),
+                         min_successful_replicates::Union{Nothing,Int}=nothing)
     resume_from !== nothing && warm_start_from !== nothing &&
         throw(ArgumentError("resume_from and warm_start_from are mutually exclusive"))
     isempty(temporal) && (temporal_controls.max_step !== nothing ||
@@ -189,6 +195,9 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
     isempty(temporal) || all(p -> p in parameters, _temporal_parameters(temporal)) ||
         throw(ArgumentError("parameters must include all expanded temporal entries"))
     _validate(parameters, options)
+    minimum_successes = something(min_successful_replicates, options.repetitions ÷ 2 + 1)
+    1 <= minimum_successes <= options.repetitions ||
+        throw(ArgumentError("min_successful_replicates must be between 1 and repetitions"))
     for guess in initial, parameter in parameters
         haskey(guess, parameter.name) ||
             throw(ArgumentError("initial guess is missing $(parameter.name)"))
@@ -207,6 +216,9 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
         hasproperty(saved, :schema_version) && saved.schema_version == 1 ||
             throw(ArgumentError("checkpoint does not support exact resume"))
         if warm_start_from === nothing
+            minimum_successes = get(saved, :min_successful_replicates, saved.options.repetitions)
+            (min_successful_replicates === nothing || min_successful_replicates == minimum_successes) ||
+                throw(ArgumentError("resume minimum successful replicate count differs"))
             _check_temporal_interval_policy(saved,temporal,options.horizons)
             isequal(saved.parameters, parameters) || throw(ArgumentError("resume parameters differ; use warm_start_from to add temporal vectors"))
             isequal(get(saved, :temporal, TemporalParameter[]), temporal) ||
@@ -235,7 +247,7 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
                 k in (:horizons,:repetitions,:score_tolerance))) ||
             throw(ArgumentError("resume search options differ"))
         saved.accepted || warm_start_from !== nothing ||
-            throw(ArgumentError("cannot resume past a stage that failed its tolerance"))
+            throw(ArgumentError("cannot resume past an unaccepted stage"))
         rng = deepcopy(saved.rng)
         parents = [copy(c.values) for c in saved.survivors]
         if warm_start_from !== nothing
@@ -268,6 +280,8 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
         # Paired seeds make comparisons fair across candidates and refinement rounds.
         seeds = rand(rng, 1:typemax(Int32), options.repetitions)
         rounds = 0
+        round_evaluations = Vector{Candidate}[]
+        survivors = Candidate[]
         for round in 1:options.max_rounds_per_horizon
             rounds = round
             proposals = Dict{Symbol,Float64}[]
@@ -285,18 +299,24 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
                 horizon, round, length(parents), random_count)
             candidates = _evaluate_candidates(evaluator, proposals, horizon, seeds, execution;
                 round=round, max_rounds=options.max_rounds_per_horizon,
+                min_successful_replicates=minimum_successes,
                 regularizer=(v,h)->_temporal_penalty(v,temporal,h,temporal_controls).total)
-            survivors = _select(candidates, options.survivors, options.min_separation, active_parameters)
+            push!(round_evaluations, candidates)
+            eligible = filter(c -> isfinite(c.score), candidates)
+            isempty(eligible) && continue
+            survivors = _select(eligible, options.survivors, options.min_separation, active_parameters)
             parents = [copy(candidate.values) for candidate in survivors]
             options.score_tolerance !== nothing &&
                 first(survivors).score <= options.score_tolerance && break
         end
-        met = options.score_tolerance === nothing || first(survivors).score <= options.score_tolerance
-        accepted = met || !options.require_tolerance
+        met = !isempty(survivors) &&
+            (options.score_tolerance === nothing || first(survivors).score <= options.score_tolerance)
+        accepted = !isempty(survivors) && (met || !options.require_tolerance)
         next_radius = max(radius * options.radius_decay, 1e-4)
         state = (schema_version=1, stage=stage, horizon=horizon, radius=radius,
                  next_radius=next_radius, rng=deepcopy(rng), rounds=rounds,
                  replicate_seeds=seeds, tolerance_met=met, accepted=accepted,
+                 min_successful_replicates=minimum_successes, round_evaluations=round_evaluations,
                  survivors=survivors, options=options, parameters=parameters)
         isempty(temporal) || (state = merge(state, (temporal=temporal,temporal_controls=temporal_controls,
             temporal_interval_policy=TEMPORAL_INTERVAL_POLICY)))
@@ -304,9 +324,10 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
         _save_checkpoint(joinpath(options.checkpoint_dir,
                                   "stage_$(lpad(stage, 3, '0'))_day_$(horizon).jls"), state)
         if !accepted
-            if !isfinite(first(survivors).score)
+            if isempty(survivors)
+                options.score_tolerance !== nothing && options.require_tolerance || return survivors
                 error("All candidate evaluations failed at day $horizon; checkpoint saved. " *
-                      "This is an evaluation failure, not a score-tolerance mismatch." *
+                      "No candidate met the minimum successful replicate count." *
                       _evaluation_failure_hint(evaluator, horizon))
             end
             error("Score tolerance $(options.score_tolerance) not reached at day $horizon " *

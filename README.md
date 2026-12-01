@@ -116,6 +116,7 @@ All of these settings go in `[search]`:
 | `random_starts` | Random proposals in the first round; later rounds add one quarter, at least one | `48` |
 | `trials_per_survivor` | Mutations per parent in later rounds/stages | `8` |
 | `repetitions` | Separate launcher invocations per candidate | `3` |
+| `min_successful_replicates` | Minimum finite results per candidate. Launcher profiles default to all repetitions. | `2` |
 | `initial_radius` | Gaussian mutation standard deviation in normalized parameter space | `0.20` |
 | `radius_decay` | Multiplier applied after each completed stage | `0.75` |
 | `min_separation` | Preferred Euclidean distance between survivors in normalized space | `0.03` |
@@ -560,8 +561,8 @@ Nonzero process exits, timeouts, missing/malformed output, missing trajectories,
 short series and nonfinite/negative predictions fail the invocation. Short
 series are not silently padded: this may reject a genuinely extinct epidemic,
 which needs an explicit termination/padding policy before using this adapter
-for that case. Every repetition must succeed; otherwise the candidate score is
-`Inf`. Successful repetition scores are combined using their median. Candidates
+for that case. Candidates must meet the configured minimum number of successful
+replicates to advance. Their score uses the median of successful repetitions. Candidates
 at a stage share replicate seeds for paired comparisons; changing `params_seed`
 does not by itself establish independence of all simulator RNG streams.
 
@@ -570,12 +571,14 @@ The adapter kills a timed-out launcher process and records the error. Its
 launcher must already have its dependencies installed.
 
 A successful fit writes `best_config.json` (directly runnable with the launcher)
-and `fit_result.json`. The exported configuration uses the first stage replicate
-seed, which is recorded in the result; the fit score is the median across all
-replicates, not a claim about that single seed.
+and `fit_result.json`. The exported configuration uses the finalist's first
+successful replicate seed. The result records that seed and uses `null` for
+failed replicate scores.
 
-Stage checkpoints include sorted survivors, all replicate scores, paired seeds,
-RNG state, radius, number of rounds and tolerance status. Resume **after an
+Stage checkpoints include sorted survivors and `round_evaluations` with every
+proposal in each round, including rejected proposals. Pair each proposal's
+`replicate_scores` with the stage's `replicate_seeds` to inspect each attempt.
+Resume restores the replicate minimum, RNG state and radius **after an
 accepted stage** with identical search options and parameters:
 
 ```sh
@@ -605,3 +608,28 @@ Custom evaluator exceptions propagate; the launcher adapter converts operational
 simulation failures into logged `Inf` results. For the Julia API, construct
 `LauncherConfig`, `MetricTarget`, and `LauncherEvaluator` directly, or call
 `load_fit_config` / `fit_launcher` with a TOML profile.
+
+Custom searches default to a strict majority of successful replicates. Pass
+`min_successful_replicates` to `temporal_search` to change it. With no
+eligible survivors after refinement, the search saves a checkpoint and stops.
+The Julia API resumes via `temporal_search(evaluator, parameters; options,
+resume_from=checkpoint_path)`.
+
+## Run a six-month synthetic recovery
+
+From the repository root, run:
+
+```sh
+julia --project=. examples/recover_synthetic.jl
+```
+
+The script draws a hidden baseline, trend, and seasonal amplitude, then saves 180
+daily observations to `target.csv`. It loads that file and fits from independent
+random starts, using the first 150 days in 30-day increments. The final 30 days
+are held out. The script prints the true and fitted parameters and fails if
+either trajectory RMSE exceeds 0.02 or any absolute parameter error exceeds
+0.04. It prints the output location and writes stage checkpoints beside the CSV.
+
+The default seed makes the example repeatable. Pass an output root and a seed to
+generate a different target, for example
+`julia --project=. examples/recover_synthetic.jl /tmp 42`.
