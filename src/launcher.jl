@@ -127,14 +127,29 @@ function _set_path!(config, path, value)
     config
 end
 
+function _check_launcher_input(key, path)
+    isfile(path) || throw(ArgumentError("launcher input $key does not exist: $path"))
+    pointer_header = codeunits("version https://git-lfs.github.com/spec/v1")
+    try
+        is_pointer = open(io -> read(io, length(pointer_header)) == pointer_header, path)
+        is_pointer && throw(ArgumentError("Git LFS pointer. Run git lfs pull in the input repository."))
+        if lowercase(splitext(path)[2]) == ".jld2"
+            jldopen(keys, path, "r")
+        end
+    catch err
+        err isa InterruptException && rethrow()
+        throw(ArgumentError("cannot read launcher input $key at $path: $(sprint(showerror, err))"))
+    end
+    path
+end
+
 function _normalize_input_paths!(node, base)
     if node isa AbstractDict
         for (key, value) in node
             if value isa AbstractString && (endswith(key, "_path") ||
                     key in ("order_file", "order_data", "immunity_events"))
                 path = isabspath(value) ? normpath(value) : normpath(joinpath(base, value))
-                isfile(path) || throw(ArgumentError("launcher input $key does not exist: $path"))
-                node[key] = path
+                node[key] = _check_launcher_input(key, path)
             else
                 _normalize_input_paths!(value, base)
             end

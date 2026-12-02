@@ -34,6 +34,17 @@
         @test report["candidates"][1]["data_score"]≈first(result.candidates).score
         @test isfile(joinpath(result.directory,"best_config.json"))
         @test_throws ArgumentError validate_launcher(path,checkpoint;repetitions=0)
+
+        script = joinpath(@__DIR__, "..", "scripts", "validate_launcher.jl")
+        command = `$(Base.julia_cmd()) --startup-file=no --project=$(dirname(Base.active_project())) $script $path $checkpoint 1 1 0`
+        log = joinpath(directory, "validation-cli.log")
+        process = open(log, "w") do io
+            run(pipeline(ignorestatus(command); stdout=io))
+        end
+        @test process.exitcode == 1
+        @test occursin("NOT REACHED", read(log, String))
+        @test read(checkpoint) == original
+
         # Failed validation writes null scores and diagnostics, never a winning config.
         seed["fixture_mode"]="exit"
         MTA._write_json(seed_path,seed)
