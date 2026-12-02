@@ -705,12 +705,24 @@ julia --project=. scripts/grid_warmup.jl experiments/saxony_grid.toml --check
 julia --project=. scripts/grid_warmup.jl experiments/saxony_grid.toml
 ```
 
-The first round evaluates all 81 combinations of the baseline and ±5% of the
-baseline for each of `contact_tracing.probability`, `mild_detection_prob`,
-`transmission_probabilities.age_coupling_param`, and
+By default the first round evaluates all 81 combinations of the baseline and
+±5% of the baseline for each of `contact_tracing.probability`,
+`mild_detection_prob`, `transmission_probabilities.age_coupling_param`, and
 `transmission_probabilities.household`. Every evaluation uses the profile's
 same `seed = 42` and one trajectory. The detection delay, severity multipliers,
 and temporal modulation vectors come from the baseline JSON.
+
+Set the center configuration and run one round at ±10% with the following commands.
+
+```sh
+export MOCOSSIM_SEED_CONFIG="/absolute/path/to/center_config.json"
+julia --project=. scripts/grid_warmup.jl experiments/saxony_grid.toml --step 0.10 --rounds 1
+```
+
+`--step` is a fraction of each parameter's center value and supports multiples
+of 0.0125. All three initial levels must fit the parameter bounds. `--rounds`
+overrides the profile's round limit. Add `--check` to print the levels and
+evaluation budget before running.
 
 The loss is the larger of the two absolute relative errors in cumulative
 detections and deaths, scaled by the preferred tolerances of 25% and 30%,
@@ -737,17 +749,18 @@ excluded by the cutoff or by multiple introductions.
 
 When a better point improves the loss by at least 1% at the edge of a grid,
 the next round moves the center at the same step. Entering the warmup
-tolerances also counts as an improvement. Otherwise the step halves, from
-5% to 2.5% and then to 1.25% of the baseline. Each round can follow two distinct
+tolerances also counts as an improvement. Otherwise the step shrinks toward
+the minimum of 1.25% of the baseline. Each round can follow two distinct
 centers and reuses any point already evaluated with the fixed seed. The search
 reports convergence after two rounds with less than 1% improvement when the
 neighborhoods at 1.25% are covered and the best point meets the warmup
 tolerances. A plateau outside the tolerances, a failed evaluation in the final
-neighborhoods, or reaching the six-round limit has its own stop reason.
+neighborhoods, or reaching the configured round limit has its own stop reason.
 
 `grid_result.json` is updated after each round. It records per-parameter
-sensitivity from matched triples in the initial grid, the scored points, and
-paths to up to four competing starting JSON configurations. Competitors must
+sensitivity from matched triples in the initial grid (`minus_step` and
+`plus_step`), the scored points, and paths to up to four competing starting
+JSON configurations. Competitors must
 be in the same tolerance category, within 2% of the best loss, and differ by
 at least 5% of the baseline in one parameter. Use a selected JSON as
 `MOCOSSIM_SEED_CONFIG` for a new temporal run. The temporal profile determines
