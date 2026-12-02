@@ -672,3 +672,34 @@ checkpoints beside the CSV.
 The default seed makes the example repeatable. Pass an output root and a seed to
 generate a different target, for example
 `julia --project=. examples/recover_synthetic.jl /tmp 42`.
+
+## Compare optimization methods at a fixed horizon
+
+After [setting up the bundled Saxony profiles](#set-up-the-bundled-saxony-profiles),
+run the optimizer benchmark. The arguments after the profile are horizon,
+training candidates per method, candidates per batch, and fresh validation seeds.
+
+```sh
+julia --project=. scripts/benchmark_optimizers.jl experiments/saxony_temporal_fast.toml 14 32 8 3
+```
+
+The benchmark compares survivor selection with Gaussian mutations, CMA-ES with
+adaptive covariance and a global step size, and batched Bayesian optimization
+with a Matérn-5/2 Gaussian process. They share the starting batch, fixed temporal
+history, bounds, penalties, and training seeds. Each method evaluates the full
+training budget. Its best finite candidate is then re-scored on the same fresh
+seeds as the other finalists. The profile's worker limit also applies to the
+benchmark. The JSON report records attempted launcher calls, training time,
+scores, and replicate results.
+
+The benchmark uses the baseline's values for intervals outside the active one.
+Keep `death_multiplier` and `hospitalization_multiplier` fixed at the bundled
+Saxony values. The benchmark rejects changes or parameter mappings for these
+multipliers.
+
+Launcher evaluation reports include an exported dark figure, computed as
+the sum of `daily_infections` divided by the sum of `daily_detections` over the
+requested prefix and all trajectories in that invocation. The working target
+is 2.5–4. A missing series or zero detections makes the ratio unavailable.
+The benchmark includes the ratio per fresh seed. Treat it as a diagnostic
+because the current exporter can change historical counts after reinfections.

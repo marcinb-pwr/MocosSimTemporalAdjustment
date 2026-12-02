@@ -240,14 +240,41 @@ function _smooth_at(values, day, window)
     mean(bucket)
 end
 
+function _reported_dark_figure(file, ids, horizon)
+    totals = Float64[]
+    for metric in ("daily_infections", "daily_detections")
+        total = 0.0
+        for id in ids
+            group = file[id]
+            haskey(group, metric) || return (; ratio=nothing, status="missing_series", metric)
+            series = group[metric]
+            series isa AbstractVector && length(series) >= horizon ||
+                return (; ratio=nothing, status="invalid_series", metric)
+            prefix = view(series, 1:horizon)
+            all(x -> x isa Real && isfinite(x) && x >= 0, prefix) ||
+                return (; ratio=nothing, status="invalid_series", metric)
+            total += sum(Float64, prefix)
+        end
+        isfinite(total) || return (; ratio=nothing, status="invalid_series", metric)
+        push!(totals, total)
+    end
+    infections, detections = totals
+    detections == 0 && return (; ratio=nothing, status="zero_detections", infections, detections)
+    ratio = infections / detections
+    isfinite(ratio) || return (; ratio=nothing, status="invalid_ratio", infections, detections)
+    status = 2.5 <= ratio <= 4.0 ? "within_target" : "outside_target"
+    (; ratio, status, infections, detections)
+end
+
 """Weighted normalized RMSE, averaged over trajectories. No zero-padding of short output."""
 function score_daily(path::AbstractString, targets::Vector{MetricTarget}, horizon::Int;
-                     smoothing_days::Int=7, expected_trajectories::Int=1)
+                     smoothing_days::Int=7, expected_trajectories::Int=1,
+                     report_dark_figure::Bool=false)
     horizon > 0 && smoothing_days > 0 && expected_trajectories > 0 ||
         throw(ArgumentError("horizon, smoothing_days and expected_trajectories must be positive"))
     isempty(targets) && throw(ArgumentError("at least one metric is required"))
     components = Dict{String,Any}()
-    jldopen(path, "r") do file
+    dark_figure = jldopen(path, "r") do file
         ids = sort!(filter(k -> tryparse(Int, k) !== nothing, collect(keys(file))); by=x -> parse(Int, x))
         ids == string.(1:expected_trajectories) || error("missing or unexpected trajectory groups")
         for target in targets
@@ -277,10 +304,18 @@ function score_daily(path::AbstractString, targets::Vector{MetricTarget}, horizo
                                           "weight" => target.weight, "days" => days,
                                           "trajectory_scores" => losses)
         end
+        if report_dark_figure
+            try
+                _reported_dark_figure(file, ids, horizon)
+            catch err
+                err isa InterruptException && rethrow()
+                (; ratio=nothing, status="unreadable_series", error=sprint(showerror, err))
+            end
+        end
     end
     score = sum(target.weight * components[target.name]["score"] for target in targets) /
             sum(target.weight for target in targets)
-    (score=score, components=components)
+    report_dark_figure ? (; score, components, dark_figure) : (; score, components)
 end
 
 function _write_json(path, value)
@@ -383,11 +418,13 @@ function (evaluator::LauncherEvaluator)(values, horizon, seed)
             end
         end
         result = score_daily(daily_path, evaluator.targets, horizon;
-            smoothing_days=evaluator.smoothing_days, expected_trajectories=config.num_trajectories)
+            smoothing_days=evaluator.smoothing_days, expected_trajectories=config.num_trajectories,
+            report_dark_figure=true)
         isfinite(result.score) || error("nonfinite score")
         score = result.score
         report["score"] = score
         report["metrics"] = result.components
+        report["dark_figure"] = Dict(String(key) => value for (key, value) in pairs(result.dark_figure))
         report["status"] = "completed"
     catch err
         err isa InterruptException && rethrow()
