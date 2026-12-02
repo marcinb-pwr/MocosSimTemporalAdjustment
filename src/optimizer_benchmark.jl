@@ -51,14 +51,6 @@ function _benchmark_cma_proposals(rng, state, count)
     [clamp.(state.mean + state.sigma * (root * randn(rng, length(state.mean))), 0, 1) for _ in 1:count]
 end
 
-function _benchmark_kernel(a, b)
-    distance = sqrt(5) * norm(a - b) / 0.35
-    (1 + distance + distance^2 / 3) * exp(-distance)
-end
-
-# Matérn-5/2 Gaussian process with a standardized loss and a fixed nugget.
-# For each point selected in the batch, condition on its predicted mean so the
-# next point accounts for the information gained without using its actual loss.
 function _benchmark_bayesian_proposals(rng, points, losses, count)
     n = length(first(points))
     valid = findall(isfinite, losses)
@@ -69,21 +61,9 @@ function _benchmark_bayesian_proposals(rng, points, losses, count)
     pool_size = max(192, 2 * count)
     pool = [rand(rng, n) for _ in 1:pool_size]
     append!(pool, (clamp.(best + 0.18 * randn(rng, n), 0, 1) for _ in 1:pool_size))
-    nugget = 0.01
-    train_cov = Symmetric([_benchmark_kernel(a, b) for a in x, b in x] + nugget * I)
-    factor = cholesky(train_cov)
-    projected = factor.L \ [_benchmark_kernel(a, b) for a in x, b in pool]
-    standardized = (y .- mean(y)) / max(std(y), eps(Float64))
-    prediction = projected' * (factor.L \ standardized)
-    uncertainty = [_benchmark_kernel(a, b) for a in pool, b in pool] - projected' * projected
-
-    selected = Vector{Float64}[]
+    selected = pool[_bayesian_batch(x, y, pool, count)]
     while length(selected) < count
-        index = argmin(prediction - 2 * sqrt.(max.(diag(uncertainty), 0)))
-        push!(selected, pool[index])
-        cross = uncertainty[:, index]
-        uncertainty -= (cross * cross') / (max(uncertainty[index, index], 0) + nugget)
-        prediction[findall(==(pool[index]), pool)] .= Inf
+        push!(selected, rand(rng, n))
     end
     selected
 end

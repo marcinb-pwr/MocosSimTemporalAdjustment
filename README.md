@@ -137,6 +137,8 @@ All of these settings go in `[search]`:
 
 | Setting | Meaning | Example |
 | --- | --- | --- |
+| `optimizer` | `"bayesian"` for adaptive proposals or `"heuristic"` for survivor mutations | `"bayesian"` |
+| `bayesian_batch_size` | Maximum new proposals per Bayesian update, independent of the worker limit | `8` |
 | `start_day` | First prefix to fit | `14` |
 | `step_days` | Number of days added at each stage | `14` |
 | `end_day` | Last fitting day; always included | `84` |
@@ -145,8 +147,8 @@ All of these settings go in `[search]`:
 | `require_tolerance` | Stop after saving a checkpoint if the stage misses the tolerance | `true` |
 | `max_rounds_per_horizon` | Maximum refinement rounds at each stage | `5` |
 | `survivors` | Number of candidate parameter sets retained | `12` |
-| `random_starts` | Random proposals in the first round; later rounds add one quarter, at least one | `48` |
-| `trials_per_survivor` | Mutations per parent in later rounds/stages | `8` |
+| `random_starts` | First-round proposal budget; later rounds use one quarter, at least one | `48` |
+| `trials_per_survivor` | Additional proposals per parent in later rounds/stages | `8` |
 | `repetitions` | Separate launcher invocations per candidate | `3` |
 | `min_successful_replicates` | Minimum finite results per candidate. Launcher profiles default to all repetitions. | `2` |
 | `initial_radius` | Gaussian mutation standard deviation in normalized parameter space | `0.20` |
@@ -176,6 +178,27 @@ max(1, random_starts ÷ 4)` proposals, times `repetitions`. Start small when
 checking your machine; the example's larger settings can launch thousands of
 simulations. `execution.max_workers` controls concurrent candidate evaluations;
 `launcher.threads` controls threads **inside each launcher process**.
+
+### Fit with Bayesian proposals
+
+The two temporal Saxony profiles use `optimizer = "bayesian"`. At each horizon,
+the search re-scores inherited survivors on paired seeds and draws a small
+random starting batch. A Matérn-5/2 Gaussian process then models the combined
+score and chooses each new batch from feasible random and local proposals. The
+model includes frozen past modulation values as context. Each new horizon
+starts a new score history. The search keeps the best eligible candidates from
+all rounds at that horizon and checks the tolerance after each batch.
+
+The initial re-scoring and random starting points count toward the round
+budget. When there are too few finite scores to fit the process, proposals come
+from the feasible pool. Exact resume restores the optimizer and its batch size
+from the checkpoint. To resume an older heuristic checkpoint with the same
+algorithm, set `optimizer = "heuristic"` or omit the setting. Use the existing
+warm-start command to switch optimizers between temporal stages.
+
+From Julia, pass `optimizer=:bayesian` and optionally `bayesian_batch_size=8`
+to `temporal_search`. Without an explicit method or checkpoint, the Julia API
+and custom TOML profiles use the heuristic.
 
 ## Run candidates concurrently
 
@@ -433,11 +456,10 @@ step limits, penalty weights, eight workers and search population. It changes
 `search.repetitions` to **1**, keeps the same **0.65** tolerance, and uses separate
 output/checkpoint directories under `runs/saxony-temporal-fast`.
 
-At later horizons this is 120 candidates × 1 seed = **120 simulations per round**,
-instead of 360. A comparable 49-minute round should take roughly 16 minutes,
-subject to process timing and machine load. The 0.65 tolerance can avoid
-additional rounds compared with the former 0.5 setting; it does not guarantee acceptance. These are exploration
-results: a good score on one seed can be sensitive to simulation randomness.
+At later horizons the round budget is 120 candidates × 1 seed = **120
+simulations**, versus 360 with three seeds. Bayesian fitting can stop after a
+batch reaches the tolerance. A candidate's score on one seed can be sensitive
+to simulation randomness.
 
 ```sh
 julia --project=. scripts/fit_launcher.jl experiments/saxony_temporal_fast.toml --check

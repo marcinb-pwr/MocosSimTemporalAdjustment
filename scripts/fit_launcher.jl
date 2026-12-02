@@ -9,6 +9,9 @@ if length(ARGS) == 2
     fit = load_fit_config(ARGS[1])
     println("Configuration valid; no simulation started.")
     println("Horizons: ", fit.options.horizons)
+    println("Optimizer: ", something(fit.optimizer, :heuristic))
+    fit.optimizer === :bayesian &&
+        println("Bayesian adaptive batch size: ", something(fit.bayesian_batch_size, 8))
     println("Parameters: ", join(string.(getfield.(fit.parameters, :name)), ", "))
     println("Score tolerance: ", fit.options.score_tolerance)
     println("Simulation seeds per candidate: ", fit.options.repetitions)

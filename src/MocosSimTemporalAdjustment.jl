@@ -118,6 +118,7 @@ function _evaluate(evaluator, values, horizon, seeds; on_replicate=score -> noth
 end
 
 include("execution.jl")
+include("bayesian_search.jl")
 
 function _distance(a, b, parameters)
     sqrt(sum((_unit(p, a[p.name]) - _unit(p, b[p.name]))^2 for p in parameters))
@@ -159,7 +160,8 @@ _cancel_evaluations(evaluator) = nothing
     temporal_search(evaluator, parameters; options=SearchOptions(), initial=[],
                     resume_from=nothing, warm_start_from=nothing,
                     temporal=TemporalParameter[], temporal_controls=TemporalControls(),
-                    execution=ExecutionOptions(), min_successful_replicates=nothing)
+                    execution=ExecutionOptions(), min_successful_replicates=nothing,
+                    optimizer=nothing, bayesian_batch_size=nothing)
 
 Fit progressively longer prefixes of a time series. `evaluator(values, horizon, seed)`
 must run the simulator and return a finite loss (lower is better). At each horizon,
@@ -173,9 +175,14 @@ finite loss plus temporal regularization. If no candidate qualifies after the
 last round, save the stage and stop. Temporal step limits
 constrain only the active interval against each survivor's preceding interval.
 
+`optimizer=:bayesian` learns from the scores observed at the current horizon
+and chooses the next batch from proposals that obey the temporal bounds.
+`bayesian_batch_size` controls the adaptive batch size and defaults to 8. Fresh
+searches default to `:heuristic` when `optimizer` is omitted.
+
 Every completed stage is atomically serialized before the next stage begins. The
 return value is the final stage's ranked survivor vector. `resume_from` restores
-the optimizer RNG, radius and minimum replicate count after an accepted stage;
+the optimizer, RNG, radius and minimum replicate count after an accepted stage;
 search options (except the checkpoint directory) and parameter definitions must match.
 `execution.max_workers` bounds concurrent candidate evaluations and may change
 on resume. Proposal RNG generation and result ordering do not depend on scheduling.
@@ -188,7 +195,9 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
                          temporal::Vector{TemporalParameter}=TemporalParameter[],
                          temporal_controls::TemporalControls=TemporalControls(),
                          execution::ExecutionOptions=ExecutionOptions(),
-                         min_successful_replicates::Union{Nothing,Int}=nothing)
+                         min_successful_replicates::Union{Nothing,Int}=nothing,
+                         optimizer::Union{Nothing,Symbol}=nothing,
+                         bayesian_batch_size::Union{Nothing,Int}=nothing)
     resume_from !== nothing && warm_start_from !== nothing &&
         throw(ArgumentError("resume_from and warm_start_from are mutually exclusive"))
     isempty(temporal) && (temporal_controls.max_step !== nothing ||
@@ -197,6 +206,9 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
     isempty(temporal) || all(p -> p in parameters, _temporal_parameters(temporal)) ||
         throw(ArgumentError("parameters must include all expanded temporal entries"))
     _validate(parameters, options)
+    _validate_search_optimizer(optimizer, bayesian_batch_size)
+    selected_optimizer = something(optimizer, :heuristic)
+    adaptive_batch_size = something(bayesian_batch_size, 8)
     minimum_successes = something(min_successful_replicates, options.repetitions ÷ 2 + 1)
     1 <= minimum_successes <= options.repetitions ||
         throw(ArgumentError("min_successful_replicates must be between 1 and repetitions"))
@@ -217,7 +229,16 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
         saved = load_checkpoint(checkpoint_path)
         hasproperty(saved, :schema_version) && saved.schema_version == 1 ||
             throw(ArgumentError("checkpoint does not support exact resume"))
+        saved_optimizer = get(saved, :optimizer, :heuristic)
+        saved_batch_size = get(saved, :bayesian_batch_size, 8)
+        selected_optimizer = something(optimizer, saved_optimizer)
+        adaptive_batch_size = something(bayesian_batch_size, saved_batch_size)
+        _validate_search_optimizer(selected_optimizer, adaptive_batch_size)
         if warm_start_from === nothing
+            selected_optimizer == saved_optimizer ||
+                throw(ArgumentError("resume optimizer differs; use warm_start_from to change it"))
+            selected_optimizer === :bayesian && adaptive_batch_size != saved_batch_size &&
+                throw(ArgumentError("resume Bayesian batch size differs"))
             minimum_successes = get(saved, :min_successful_replicates, saved.options.repetitions)
             (min_successful_replicates === nothing || min_successful_replicates == minimum_successes) ||
                 throw(ArgumentError("resume minimum successful replicate count differs"))
@@ -275,6 +296,8 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
             throw(ArgumentError("warm start needs at least one remaining horizon"))
     end
 
+    execution.progress && println(stderr, "Optimizer: ", selected_optimizer,
+        selected_optimizer === :bayesian ? " (adaptive batch size $adaptive_batch_size)" : "")
     for (stage, horizon) in enumerate(options.horizons)
         stage < first_stage && continue
         active_parameters = _active_parameters(parameters, temporal, horizon)
@@ -284,27 +307,40 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
         rounds = 0
         round_evaluations = Vector{Candidate}[]
         survivors = Candidate[]
+        archive = Candidate[]
+        encode = selected_optimizer === :bayesian ? _bayesian_encoder(parameters, active_parameters, temporal, horizon) : nothing
+        regularizer = (values, day) -> _temporal_penalty(values, temporal, day, temporal_controls).total
         for round in 1:options.max_rounds_per_horizon
             rounds = round
-            proposals = Dict{Symbol,Float64}[]
-            append!(proposals, parents)
             random_count = stage == 1 && round == 1 ? options.random_starts : max(1, options.random_starts ÷ 4)
-            append!(proposals, (_random_proposal(rng, active_parameters, temporal, parents;
-                horizon=horizon,controls=temporal_controls) for _ in 1:random_count))
-            if stage > 1 || round > 1
-                for parent in parents, _ in 1:options.trials_per_survivor
-                    push!(proposals, _mutate_proposal(rng, parent, active_parameters, radius, temporal;
-                        horizon=horizon,controls=temporal_controls))
+            refine = stage > 1 || round > 1
+            propose_random = () -> _random_proposal(rng, active_parameters, temporal, parents;
+                horizon, controls=temporal_controls)
+            propose_local = parent -> _mutate_proposal(rng, parent, active_parameters, radius, temporal;
+                horizon, controls=temporal_controls)
+            evaluate = proposals -> _evaluate_candidates(evaluator, proposals, horizon, seeds, execution;
+                round, max_rounds=options.max_rounds_per_horizon,
+                min_successful_replicates=minimum_successes, regularizer)
+            candidates = if selected_optimizer === :bayesian
+                budget = length(parents) + random_count
+                refine && (budget += length(parents) * options.trials_per_survivor)
+                _run_bayesian_round!(archive, evaluate, encode, propose_random, propose_local, rng, parents;
+                    budget, random_count, batch_size=adaptive_batch_size, survivor_count=options.survivors,
+                    tolerance=options.score_tolerance)
+            else
+                proposals = copy(parents)
+                append!(proposals, (propose_random() for _ in 1:random_count))
+                if refine
+                    for parent in parents, _ in 1:options.trials_per_survivor
+                        push!(proposals, propose_local(parent))
+                    end
                 end
+                execution.progress && _report_temporal_proposals(stderr, temporal, proposals,
+                    horizon, round, length(parents), random_count)
+                evaluate(proposals)
             end
-            execution.progress && _report_temporal_proposals(stderr, temporal, proposals,
-                horizon, round, length(parents), random_count)
-            candidates = _evaluate_candidates(evaluator, proposals, horizon, seeds, execution;
-                round=round, max_rounds=options.max_rounds_per_horizon,
-                min_successful_replicates=minimum_successes,
-                regularizer=(v,h)->_temporal_penalty(v,temporal,h,temporal_controls).total)
             push!(round_evaluations, candidates)
-            eligible = filter(c -> isfinite(c.score), candidates)
+            eligible = filter(c -> isfinite(c.score), selected_optimizer === :bayesian ? archive : candidates)
             isempty(eligible) && continue
             survivors = _select(eligible, options.survivors, options.min_separation, active_parameters)
             parents = [copy(candidate.values) for candidate in survivors]
@@ -319,6 +355,7 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
                  next_radius=next_radius, rng=deepcopy(rng), rounds=rounds,
                  replicate_seeds=seeds, tolerance_met=met, accepted=accepted,
                  min_successful_replicates=minimum_successes, round_evaluations=round_evaluations,
+                 optimizer=selected_optimizer, bayesian_batch_size=adaptive_batch_size,
                  survivors=survivors, options=options, parameters=parameters)
         isempty(temporal) || (state = merge(state, (temporal=temporal,temporal_controls=temporal_controls,
             temporal_interval_policy=TEMPORAL_INTERVAL_POLICY)))

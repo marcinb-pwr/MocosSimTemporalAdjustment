@@ -31,7 +31,8 @@ function load_fit_config(path::AbstractString)
     config = LauncherConfig(; (Symbol(k) => v for (k,v) in launcher)...)
     search = copy(get(raw, "search", Dict{String,Any}()))
     _reject_unknown(search, vcat(collect(String.(fieldnames(SearchOptions))),
-        ["start_day", "step_days", "end_day", "min_successful_replicates"]), "search")
+        ["start_day", "step_days", "end_day", "min_successful_replicates",
+         "optimizer", "bayesian_batch_size"]), "search")
     if haskey(search, "horizons")
         any(haskey(search, k) for k in ("start_day", "step_days", "end_day")) &&
             throw(ArgumentError("use horizons OR start_day/step_days/end_day"))
@@ -42,6 +43,12 @@ function load_fit_config(path::AbstractString)
     search["checkpoint_dir"] = haskey(search, "checkpoint_dir") ?
         _config_path(base, search["checkpoint_dir"]) : joinpath(config.output_dir, "checkpoints")
     min_successful_replicates = pop!(search, "min_successful_replicates", nothing)
+    optimizer = pop!(search, "optimizer", nothing)
+    optimizer === nothing || optimizer isa AbstractString ||
+        throw(ArgumentError("search.optimizer must be a string"))
+    optimizer = optimizer === nothing ? nothing : Symbol(optimizer)
+    bayesian_batch_size = pop!(search, "bayesian_batch_size", nothing)
+    _validate_search_optimizer(optimizer, bayesian_batch_size)
     options = SearchOptions(; (Symbol(k) => v for (k,v) in search)...)
     if min_successful_replicates !== nothing
         min_successful_replicates isa Int && 1 <= min_successful_replicates <= options.repetitions ||
@@ -114,6 +121,7 @@ function load_fit_config(path::AbstractString)
     end
     (evaluator=evaluator, parameters=parameters, options=options, execution=execution,
      min_successful_replicates=min_successful_replicates,
+     optimizer=optimizer, bayesian_batch_size=bayesian_batch_size,
      temporal=temporal,temporal_controls=temporal_controls)
 end
 
@@ -138,7 +146,8 @@ function fit_launcher(path::AbstractString; resume_from::Union{Nothing,AbstractS
     finalists = temporal_search(fit.evaluator, fit.parameters; options=fit.options,
                                resume_from=resume_from, warm_start_from=warm_start_from,
                                temporal=fit.temporal,temporal_controls=fit.temporal_controls,
-                               execution=fit.execution, min_successful_replicates=minimum_successes)
+                               execution=fit.execution, min_successful_replicates=minimum_successes,
+                               optimizer=fit.optimizer, bayesian_batch_size=fit.bayesian_batch_size)
     isempty(finalists) && error("No candidate met the minimum successful replicate count. " *
                                "See checkpoints in $(fit.options.checkpoint_dir).")
     best = first(finalists)
@@ -146,13 +155,19 @@ function fit_launcher(path::AbstractString; resume_from::Union{Nothing,AbstractS
                                  _evaluation_failure_hint(fit.evaluator, best.horizon))
     stage_path = joinpath(fit.options.checkpoint_dir,
         "stage_$(lpad(length(fit.options.horizons), 3, '0'))_day_$(best.horizon).jls")
-    checkpoint = resume_from !== nothing && !isfile(stage_path) ? load_checkpoint(resume_from) : load_checkpoint(stage_path)
+    resumed = resume_from === nothing ? nothing : load_checkpoint(resume_from)
+    # Resuming a completed fit returns its saved survivors without writing a new checkpoint.
+    checkpoint = resumed !== nothing && resumed.stage == length(fit.options.horizons) ?
+        resumed : load_checkpoint(stage_path)
     best_config_seed = checkpoint.replicate_seeds[findfirst(isfinite, best.replicate_scores)]
     candidate = render_candidate(fit.evaluator, best.values, best.horizon, best_config_seed)
     mkpath(fit.evaluator.config.output_dir)
     _write_json(joinpath(fit.evaluator.config.output_dir, "best_config.json"), candidate)
     _write_json(joinpath(fit.evaluator.config.output_dir, "fit_result.json"),
         Dict("score" => best.score, "horizon" => best.horizon,
+             "optimizer" => String(get(checkpoint, :optimizer, :heuristic)),
+             "bayesian_batch_size" => get(checkpoint, :optimizer, :heuristic) === :bayesian ?
+                 get(checkpoint, :bayesian_batch_size, 8) : nothing,
              "data_score" => median(filter(isfinite, best.replicate_scores)),
              "temporal_regularization" => Dict(String(k)=>v for (k,v) in
                  pairs(_temporal_penalty(best.values,fit.temporal,best.horizon,fit.temporal_controls))),
