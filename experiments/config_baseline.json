@@ -42,7 +42,7 @@
       "weight_deaths": 0
     }
   },
-  "population_path": "/Users/marcinbodych/Workspace/MocosSimTemporalAdjustment/experiments/saxony_population_v6b.jld2",
+  "population_path": "saxony_population_v6b.jld2",
   "num_trajectories": 1,
   "imported_cases": [
     {
@@ -123,7 +123,7 @@
   "transmission_probabilities": {
     "constant": 0,
     "age_coupling_param": 0.591645954325445,
-    "age_coupling_data_path": "/Users/marcinbodych/Workspace/MocosSimTemporalAdjustment/experiments/COVIMOD_Germany_Waves3-7_NonHH_NonSchool.jld2",
+    "age_coupling_data_path": "COVIMOD_Germany_Waves3-7_NonHH_NonSchool.jld2",
     "omicron_strain_multiplier": 3.06,
     "british_strain_multiplier": 1.65,
     "school": 0.09098077161497552,
@@ -429,7 +429,7 @@
     "hospitalization_ratio": 1.0,
     "death_multiplier": 1.0,
     "immunization": {
-      "immunity_events": "/Users/marcinbodych/Workspace/MocosSimTemporalAdjustment/experiments/events_sax_school_class_v6b_20200903.jld2"
+      "immunity_events": "events_sax_school_class_v6b_20200903.jld2"
     }
   }
 }

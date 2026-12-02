@@ -43,6 +43,37 @@ location, append a **new** directory:
 julia --project=MocosSimTemporalAdjustment MocosSimTemporalAdjustment/scripts/smoke_launcher.jl ./MocosSimLauncher ./smoke-output
 ```
 
+## Set up the bundled Saxony profiles
+
+From the optimizer repository root, use Julia 1.7.0 and Git LFS. Create a
+dedicated launcher checkout so the model pin applies to its own Julia project.
+
+```sh
+git lfs install --local
+git lfs pull --include='experiments/*.jld2' --exclude=''
+git clone --branch mbodych/class_and_school --no-checkout \
+  https://github.com/marcinb-pwr/MocosSimLauncher.git ../MocosSimLauncher-saxony
+git -C ../MocosSimLauncher-saxony switch --detach 4c0149d0f3a5037acd51a4c9f08e510e4414e920
+julia --project=../MocosSimLauncher-saxony -e '
+using Pkg
+Pkg.instantiate()
+Pkg.add(PackageSpec(url="https://github.com/marcinb-pwr/MocosSim",
+    rev="ad945c004763f544da4f80d7ea433625147c29d6"); preserve=Pkg.PRESERVE_ALL)
+using MocosSimLauncher
+'
+julia --project=. -e 'using Pkg; Pkg.instantiate()'
+
+export MOCOSSIM_LAUNCHER_DIR="$(cd ../MocosSimLauncher-saxony && pwd)"
+export MOCOSSIM_SEED_CONFIG="$PWD/experiments/config_baseline.json"
+export MOCOSSIM_GT_DIR="$PWD/gt"
+julia --project=. scripts/fit_launcher.jl experiments/saxony_temporal_fast.toml --check
+```
+
+The seed JSON resolves its three JLD2 inputs relative to `experiments/`. The
+profiles use the bundled `daily_age_total_detections.csv` and
+`daily_age_total_deaths.csv`. The pinned MocosSim revision includes the
+[quarantine and tracing fixes](docs/saxony-reinfection-fix.md).
+
 ## Fit your own data
 
 If a smoke test reports that `MocosSim` is not installed, instantiate the
@@ -64,14 +95,15 @@ export MOCOSSIM_LAUNCHER_DIR=/absolute/path/to/MocosSimLauncher
 export MOCOSSIM_SEED_CONFIG=/absolute/path/to/working-launcher-config.json
 export MOCOSSIM_GT_DIR=/absolute/path/to/observations
 
-# Edit experiments/saxony_baseline.toml before running.
+# Edit the metrics in experiments/saxony_baseline.toml for your observation filenames.
 julia --project=. scripts/fit_launcher.jl experiments/saxony_baseline.toml --check
 julia --project=. scripts/fit_launcher.jl experiments/saxony_baseline.toml
 ```
 
 `--check` validates the profile, mappings, input paths and observations without
-starting a simulation or creating output directories. It does not instantiate
-the launcher or validate the contents of its population file. In the TOML file,
+starting a simulation or creating output directories. It rejects Git LFS
+pointers and checks that JLD2 containers can be opened. Launcher instantiation
+and dataset schema checks are separate. In the TOML file,
 `${VARIABLE}` placeholders are expanded in paths. Literal absolute paths work
 too. Other paths are relative to that TOML file. The launcher Julia executable
 defaults to the same executable running the optimizer; override `julia_bin` when
@@ -108,7 +140,7 @@ All of these settings go in `[search]`:
 | `start_day` | First prefix to fit | `14` |
 | `step_days` | Number of days added at each stage | `14` |
 | `end_day` | Last fitting day; always included | `84` |
-| `horizons` | Explicit alternative to the three day settings | `[14, 28, 56, 84]` |
+| `horizons` | Explicit alternative to the three day settings | `[14, 21, 35, 49, 63, 77, 84]` |
 | `score_tolerance` | Acceptable combined normalized error at each stage; omit to disable | `0.20` |
 | `require_tolerance` | Stop after saving a checkpoint if the stage misses the tolerance | `true` |
 | `max_rounds_per_horizon` | Maximum refinement rounds at each stage | `5` |
@@ -122,6 +154,9 @@ All of these settings go in `[search]`:
 | `min_separation` | Preferred Euclidean distance between survivors in normalized space | `0.03` |
 | `seed` | Optimizer RNG seed | `42` |
 | `checkpoint_dir` | Directory for stage checkpoints | `"../runs/fit/checkpoints"` |
+
+For calibration, extend the fitting window by 7 to 14 days per stage. The
+bundled Saxony profiles use 14-day steps.
 
 A stage stops refining as soon as its **best candidate** meets
 `score_tolerance`; otherwise it uses its round budget. With `require_tolerance =
@@ -439,7 +474,9 @@ and reports all replicate losses, their standard deviation, the median data
 score, penalties and whether each meets the validation threshold. Failed
 replicates fail the candidate. It does not edit the checkpoint, retroactively
 accept earlier stages, or advance the optimizer. A failed validation remains an
-exploration result requiring further fitting.
+exploration result requiring further fitting. The standalone validation command
+exits with status 1 when the best finite score misses the threshold. It writes
+the report first and leaves the fit and checkpoint available for continued work.
 
 Each candidate worker runs its seeds sequentially, so validating three finalists
 uses up to three simultaneous launchers. Set `TOP_N` to 8 to use up to eight
@@ -625,10 +662,12 @@ julia --project=. examples/recover_synthetic.jl
 
 The script draws a hidden baseline, trend, and seasonal amplitude, then saves 180
 daily observations to `target.csv`. It loads that file and fits from independent
-random starts, using the first 150 days in 30-day increments. The final 30 days
-are held out. The script prints the true and fitted parameters and fails if
-either trajectory RMSE exceeds 0.02 or any absolute parameter error exceeds
-0.04. It prints the output location and writes stage checkpoints beside the CSV.
+random starts. The fitting window starts at 14 days and grows by 14 days at
+each stage, with a final 12-day step to day 180. The script prints the true and
+fitted parameters and fails if the full-period trajectory RMSE exceeds 0.02 or
+any absolute parameter error exceeds 0.04. These bounds measure recovery
+against the known target. The script prints the output location and writes stage
+checkpoints beside the CSV.
 
 The default seed makes the example repeatable. Pass an output root and a seed to
 generate a different target, for example

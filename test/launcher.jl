@@ -135,7 +135,9 @@ open(joinpath(dirname(ARGS[1]), "worker_timing.json"), "w") do io
     JSON.print(io, Dict("started"=>started, "finished"=>time(), "pid"=>getpid()))
 end
 """)
-    write(joinpath(directory, "population.jld2"), "fixture input")
+    jldopen(joinpath(directory, "population.jld2"), "w") do file
+        file["population"] = [1]
+    end
     seed = Dict{String,Any}("population_path"=>"population.jld2", "stop_simulation_threshold"=>100,
         "transmission_probabilities"=>Dict{String,Any}("school"=>0.1),
         "mild_detection_prob"=>0.1, "contact_tracing"=>Dict("probability"=>0.1),
@@ -143,6 +145,32 @@ end
     path = joinpath(directory, "seed.json")
     MTA._write_json(path, seed)
     project, path, seed
+end
+
+@testset "launcher input preflight" begin
+    mktempdir() do directory
+        project, seed_path, _ = fixture_project(directory)
+        config = LauncherConfig(project_dir=project, base_config=seed_path)
+        mappings = Dict(:school => "transmission_probabilities.school")
+        targets = [MetricTarget("daily_detections", [1.0])]
+        path = joinpath(directory, "population.jld2")
+        for (contents, expected) in (
+            ("version https://git-lfs.github.com/spec/v1\n", "Git LFS pointer"),
+            ("not a JLD2 file", "cannot read launcher input population_path"),
+        )
+            write(path, contents)
+            err = try
+                LauncherEvaluator(config, mappings, targets)
+                nothing
+            catch exception
+                exception
+            end
+            @test err isa ArgumentError
+            message = sprint(showerror, err)
+            @test occursin(expected, message)
+            @test occursin(path, message)
+        end
+    end
 end
 
 @testset "subprocess launcher adapter and portable fit profile" begin

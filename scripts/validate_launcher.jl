@@ -8,6 +8,8 @@ result = validate_launcher(ARGS[1],ARGS[2];
     top_n=length(ARGS)>=4 ? parse(Int,ARGS[4]) : 3,
     score_tolerance=threshold)
 println("Validation report: ",joinpath(result.directory,"validation_result.json"))
-println("Best validation score: ",first(result.candidates).score)
-println("Threshold $threshold: ",first(result.candidates).score<=threshold ? "PASS" : "NOT REACHED")
-isfinite(first(result.candidates).score) || error("All validation candidates failed; inspect the run reports")
+best_score = first(result.candidates).score
+println("Best validation score: ", best_score)
+println("Threshold $threshold: ", best_score <= threshold ? "PASS" : "NOT REACHED")
+isfinite(best_score) || error("All validation candidates failed; inspect the run reports")
+best_score <= threshold || exit(1)
