@@ -1,0 +1,53 @@
+# Fixed-horizon warmup. Run via scripts/grid_warmup.jl.
+[launcher]
+project_dir = "${MOCOSSIM_LAUNCHER_DIR}"
+base_config = "${MOCOSSIM_SEED_CONFIG}"
+advanced_cli = "../scripts/grid_launcher.jl"
+output_dir = "../runs/saxony-grid"
+threads = 1
+num_trajectories = 1
+timeout_seconds = 3600.0
+write_summary = false
+
+[execution]
+max_workers = 4
+progress = true
+
+[search]
+horizons = [180]
+seed = 42
+repetitions = 1
+max_rounds_per_horizon = 6
+survivors = 4
+
+[[parameters]]
+name = "tracing_probability"
+path = "contact_tracing.probability"
+lower = 0.0
+upper = 1.0
+
+[[parameters]]
+name = "mild_detection_probability"
+path = "mild_detection_prob"
+lower = 0.0
+upper = 1.0
+
+[[parameters]]
+name = "age_coupling"
+path = "transmission_probabilities.age_coupling_param"
+lower = 0.0
+upper = 1.0
+
+[[parameters]]
+name = "household_probability"
+path = "transmission_probabilities.household"
+lower = 0.0
+upper = 1.0
+
+[[metrics]]
+name = "daily_detections"
+file = "${MOCOSSIM_GT_DIR}/daily_age_total_detections.csv"
+
+[[metrics]]
+name = "daily_deaths"
+file = "${MOCOSSIM_GT_DIR}/daily_age_total_deaths.csv"

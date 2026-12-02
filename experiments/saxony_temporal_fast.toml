@@ -30,6 +30,8 @@ smoothness_weight = 0.20
 reversal_weight = 0.10
 
 [search]
+optimizer = "bayesian"
+bayesian_batch_size = 8
 start_day = 14
 step_days = 14
 end_day = 84
