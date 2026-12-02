@@ -12,7 +12,7 @@ using TOML
 export Parameter, TemporalParameter, TemporalControls, SearchOptions, ExecutionOptions, Candidate, temporal_search, load_checkpoint,
        day_horizons, LauncherConfig, MetricTarget, LauncherEvaluator,
        load_observations, score_daily, render_candidate, fit_launcher, load_fit_config, validate_launcher,
-       benchmark_launcher
+       benchmark_launcher, grid_warmup
 
 """A bounded simulation parameter. `scale` is `:linear` or `:log`."""
 struct Parameter
@@ -382,5 +382,7 @@ include("launcher.jl")
 include("fit_config.jl")
 include("validation.jl")
 include("optimizer_benchmark.jl")
+include("household_attack_rate.jl")
+include("grid_warmup.jl")
 
 end

@@ -125,24 +125,30 @@ function _compare_optimizers(evaluator_for, parameters, decode, horizon, budget,
     end
 end
 
-function _benchmark_multipliers(base, paths)
+function _saxony_baseline_multipliers(base, purpose)
     reference = JSON.parsefile(joinpath(@__DIR__, "..", "experiments", "config_baseline.json"))
     baseline = reference["initial_conditions"]
     actual = base["initial_conditions"]
     multipliers = Dict{String,Union{Nothing,Float64}}()
     for name in ("death_multiplier", "hospitalization_multiplier")
-        any(path -> last(_path_parts(path)) == name, values(paths)) &&
-            throw(ArgumentError("$name cannot be optimized in the benchmark"))
         if haskey(actual, name)
             value = actual[name]
             value isa Real && !(value isa Bool) && value == baseline[name] ||
-                throw(ArgumentError("benchmark requires $name = $(baseline[name]) from the bundled Saxony baseline"))
+                throw(ArgumentError("$purpose requires $name = $(baseline[name]) from the bundled Saxony baseline"))
         end
         multipliers[name] = get(actual, name, nothing)
     end
     multipliers
 end
 
+function _benchmark_multipliers(base, paths)
+    for path in values(paths)
+        name = last(_path_parts(path))
+        name in ("death_multiplier", "hospitalization_multiplier") &&
+            throw(ArgumentError("$name cannot be optimized in the benchmark"))
+    end
+    _saxony_baseline_multipliers(base, "benchmark")
+end
 function _benchmark_parameter_bounds(fit, horizon, history)
     temporal_bounds = Dict(_temporal_name(t, _temporal_index(t, horizon)) =>
         _temporal_bounds(t, history, horizon, fit.temporal_controls) for t in fit.temporal)

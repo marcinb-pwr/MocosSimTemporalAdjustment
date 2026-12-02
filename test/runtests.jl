@@ -34,6 +34,7 @@ include("temporal_boundaries.jl")
 include("validation.jl")
 include("optimizer_benchmark.jl")
 include("bayesian_search.jl")
+include("grid_warmup.jl")
 
 @testset "validation and failed simulations" begin
     @test_throws ArgumentError Parameter(:bad, 0, 1; scale=:log)

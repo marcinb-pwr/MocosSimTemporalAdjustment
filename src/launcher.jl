@@ -367,7 +367,7 @@ function _launcher_command(config, config_path, daily_path, summary_path)
     Cmd(Cmd(args); dir=config.project_dir)
 end
 
-function (evaluator::LauncherEvaluator)(values, horizon, seed)
+function _run_launcher(read_output, evaluator::LauncherEvaluator, values, horizon, seed)
     candidate = render_candidate(evaluator, values, horizon, seed)
     config = evaluator.config
     mkpath(config.output_dir)
@@ -417,14 +417,10 @@ function (evaluator::LauncherEvaluator)(values, horizon, seed)
                     error("launcher summary has an unexpected trajectory count")
             end
         end
-        result = score_daily(daily_path, evaluator.targets, horizon;
-            smoothing_days=evaluator.smoothing_days, expected_trajectories=config.num_trajectories,
-            report_dark_figure=true)
-        isfinite(result.score) || error("nonfinite score")
-        score = result.score
+        result = read_output(report, daily_path)
+        isfinite(result) || error("nonfinite score")
+        score = result
         report["score"] = score
-        report["metrics"] = result.components
-        report["dark_figure"] = Dict(String(key) => value for (key, value) in pairs(result.dark_figure))
         report["status"] = "completed"
     catch err
         err isa InterruptException && rethrow()
@@ -433,4 +429,15 @@ function (evaluator::LauncherEvaluator)(values, horizon, seed)
         _write_json(joinpath(directory, "evaluation.json"), report)
     end
     score
+end
+
+function (evaluator::LauncherEvaluator)(values, horizon, seed)
+    _run_launcher(evaluator, values, horizon, seed) do report, daily_path
+        result = score_daily(daily_path, evaluator.targets, horizon;
+            smoothing_days=evaluator.smoothing_days, expected_trajectories=evaluator.config.num_trajectories,
+            report_dark_figure=true)
+        report["metrics"] = result.components
+        report["dark_figure"] = Dict(String(key) => value for (key, value) in pairs(result.dark_figure))
+        result.score
+    end
 end

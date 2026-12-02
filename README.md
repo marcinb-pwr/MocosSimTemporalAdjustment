@@ -695,6 +695,64 @@ The default seed makes the example repeatable. Pass an output root and a seed to
 generate a different target, for example
 `julia --project=. examples/recover_synthetic.jl /tmp 42`.
 
+## Warm up the Saxony global parameters
+
+After [setting up the bundled Saxony profiles](#set-up-the-bundled-saxony-profiles),
+use the grid profile to compare global parameters over the same 180 days.
+
+```sh
+julia --project=. scripts/grid_warmup.jl experiments/saxony_grid.toml --check
+julia --project=. scripts/grid_warmup.jl experiments/saxony_grid.toml
+```
+
+The first round evaluates all 81 combinations of the baseline and ±5% of the
+baseline for each of `contact_tracing.probability`, `mild_detection_prob`,
+`transmission_probabilities.age_coupling_param`, and
+`transmission_probabilities.household`. Every evaluation uses the profile's
+same `seed = 42` and one trajectory. The detection delay, severity multipliers,
+and temporal modulation vectors come from the baseline JSON.
+
+The loss is the larger of the two absolute relative errors in cumulative
+detections and deaths, scaled by the preferred tolerances of 25% and 30%,
+respectively. The score adds `(distance_to_attack_rate_band / 0.02)^2` for
+household attack rates outside 23–27%. A configuration meets the warmup
+tolerances when its detection error is at most 40%, its death error is at most
+50%, and its household attack rate is in the band. Complete observation
+coverage is required. The dark figure, total infection episodes divided by
+successful detections in the window, is reported against 2–4 as a diagnostic.
+Death totals use the death times sampled by the model's disease progression
+for each infection episode.
+
+The attack rate pools multi-person households with exactly one introduction
+in the window. An introduction is an infection with an outside source or an
+imported infection. Every member except the index case enters the denominator,
+including members of households where the infection never spreads. The numerator
+counts each member's first infection in the chain, including direct transmission
+from the index case and later generations transmitted by other household members.
+For a day-180 run, a household qualifies only if every infection, including
+reinfections, occurred at simulation time 166 days or earlier. Groups of at
+least 10 people all aged 80 or older are reported separately as care units.
+The report includes the numbers of households with no onward spread and those
+excluded by the cutoff or by multiple introductions.
+
+When a better point improves the loss by at least 1% at the edge of a grid,
+the next round moves the center at the same step. Entering the warmup
+tolerances also counts as an improvement. Otherwise the step halves, from
+5% to 2.5% and then to 1.25% of the baseline. Each round can follow two distinct
+centers and reuses any point already evaluated with the fixed seed. The search
+reports convergence after two rounds with less than 1% improvement when the
+neighborhoods at 1.25% are covered and the best point meets the warmup
+tolerances. A plateau outside the tolerances, a failed evaluation in the final
+neighborhoods, or reaching the six-round limit has its own stop reason.
+
+`grid_result.json` is updated after each round. It records per-parameter
+sensitivity from matched triples in the initial grid, the scored points, and
+paths to up to four competing starting JSON configurations. Competitors must
+be in the same tolerance category, within 2% of the best loss, and differ by
+at least 5% of the baseline in one parameter. Use a selected JSON as
+`MOCOSSIM_SEED_CONFIG` for a new temporal run. The temporal profile determines
+which parameters that run fits again.
+
 ## Compare optimization methods at a fixed horizon
 
 After [setting up the bundled Saxony profiles](#set-up-the-bundled-saxony-profiles),
