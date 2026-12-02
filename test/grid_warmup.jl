@@ -86,10 +86,25 @@ end
     metrics(point) = (; cumulative=(detections=100 + point[1], deaths=80 + 2point[2]),
                        attack_rate=0.25 + 0.005point[3], dark_figure=2.5 + 0.1point[4])
     archive = Dict(p => (; score=1.0, metrics=metrics(p)) for p in MTA._grid_points([MTA.GRID_ORIGIN], 4))
-    summary = MTA._grid_sensitivity(archive, [Parameter(Symbol("p$i"), 0, 1) for i in 1:4])
-    @test summary[1].changes.detections == (matched_triples=27, minus_5_percent=-4.0, plus_5_percent=4.0)
+    parameters = [Parameter(Symbol("p$i"), 0, 1) for i in 1:4]
+    summary = MTA._grid_sensitivity(archive, parameters)
+    @test summary[1].changes.detections == (matched_triples=27, minus_step=-4.0, plus_step=4.0,
+                                          minus_5_percent=-4.0, plus_5_percent=4.0)
     @test summary[1].changes.deaths.plus_5_percent == 0.0
     @test summary[2].changes.deaths.plus_5_percent == 8.0
     @test summary[3].changes.attack_rate.plus_5_percent ≈ 0.02
     @test summary[4].changes.dark_figure.minus_5_percent ≈ -0.4
+
+    initial_step = MTA._grid_step_units(0.10)
+    @test initial_step == 8
+    @test_throws ArgumentError MTA._grid_step_units(0.09)
+    @test_throws ArgumentError MTA._grid_step_units(1.0)
+    evaluate(points, round) = [(; score=1.0, metrics=metrics(p), acceptable=true) for p in points]
+    wider = MTA._grid_rounds(evaluate, _ -> true, 1, 4; initial_step)
+    @test length(wider.rounds) == 1
+    @test only(wider.rounds).relative_step == 0.10
+    @test length(wider.archive) == 81
+    @test all(Set(p[i] for p in keys(wider.archive)) == Set([-8, 0, 8]) for i in 1:4)
+    wider_summary = MTA._grid_sensitivity(wider.archive, parameters; initial_step)
+    @test wider_summary[1].changes.detections == (matched_triples=27, minus_step=-8.0, plus_step=8.0)
 end

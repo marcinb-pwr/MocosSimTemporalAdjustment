@@ -23,6 +23,16 @@ function _grid_points(centers, step)
     unique(GridPoint[center .+ step .* offset for center in centers for offset in offsets])
 end
 
+function _grid_step_units(relative_step::Real)
+    isfinite(relative_step) && GRID_MIN_RELATIVE_STEP <= relative_step < 1 ||
+        throw(ArgumentError("initial grid step must be at least 1.25% and less than 100%"))
+    units = round(Int, relative_step / GRID_MIN_RELATIVE_STEP)
+    effective_step = units * GRID_MIN_RELATIVE_STEP
+    effective_step < 1 && isapprox(relative_step, effective_step; atol=1e-12, rtol=0) ||
+        throw(ArgumentError("initial grid step must be a multiple of 1.25% below 100%"))
+    units
+end
+
 function _grid_observed(targets, horizon)
     counts = Dict(t.name => t.observed for t in targets)
     Set(keys(counts)) == Set(("daily_detections", "daily_deaths")) ||
@@ -103,12 +113,13 @@ function _grid_competitors(ranked, count)
     selected
 end
 
-function _grid_rounds(evaluate, allowed, max_rounds, survivors; on_round=(args...) -> nothing)
+function _grid_rounds(evaluate, allowed, max_rounds, survivors;
+                      initial_step=GRID_INITIAL_STEP, on_round=(args...) -> nothing)
     archive = Dict{GridPoint,NamedTuple}()
     rounds = NamedTuple[]
     selected = NamedTuple[]
     centers = [GRID_ORIGIN]
-    step = GRID_INITIAL_STEP
+    step = initial_step
     stable_rounds = 0
     previous_best = nothing
     stop_reason = "round_limit"
@@ -156,20 +167,22 @@ function _grid_rounds(evaluate, allowed, max_rounds, survivors; on_round=(args..
     (; archive, rounds, selected=first(selected, min(survivors, length(selected))), stop_reason)
 end
 
-function _grid_sensitivity(archive, parameters)
+function _grid_sensitivity(archive, parameters; initial_step=GRID_INITIAL_STEP)
     measures = (score=row -> row.score, detections=row -> row.metrics.cumulative.detections,
                 deaths=row -> row.metrics.cumulative.deaths, attack_rate=row -> row.metrics.attack_rate,
                 dark_figure=row -> row.metrics.dark_figure)
     map(eachindex(parameters)) do axis
-        low_points = [point for point in _grid_points([GRID_ORIGIN], GRID_INITIAL_STEP) if point[axis] == -GRID_INITIAL_STEP]
-        triples = [ntuple(level -> archive[Base.setindex(point, GRID_INITIAL_STEP * (level - 2), axis)], 3)
+        low_points = [point for point in _grid_points([GRID_ORIGIN], initial_step) if point[axis] == -initial_step]
+        triples = [ntuple(level -> archive[Base.setindex(point, initial_step * (level - 2), axis)], 3)
                    for point in low_points]
         changes = map(measures) do measure
             matched = [measure.(triple) for triple in triples if all(row -> isfinite(row.score), triple)]
             filter!(triple -> all(!isnothing, triple), matched)
-            (; matched_triples=length(matched),
-               minus_5_percent=isempty(matched) ? nothing : mean(lo - mid for (lo, mid, _) in matched),
-               plus_5_percent=isempty(matched) ? nothing : mean(hi - mid for (_, mid, hi) in matched))
+            minus_step = isempty(matched) ? nothing : mean(lo - mid for (lo, mid, _) in matched)
+            plus_step = isempty(matched) ? nothing : mean(hi - mid for (_, mid, hi) in matched)
+            result = (; matched_triples=length(matched), minus_step, plus_step)
+            initial_step == GRID_INITIAL_STEP ?
+                merge(result, (; minus_5_percent=minus_step, plus_5_percent=plus_step)) : result
         end
         (; name=parameters[axis].name, changes)
     end
@@ -181,10 +194,14 @@ end
 
 """Run adaptive three-level grids on four Saxony scalars with one fixed seed.
 
-Set `check=true` to validate inputs and return the search settings without
-launching simulations. The full run writes a report after each completed grid.
+Use `initial_relative_step` to change the spacing around the baseline and
+`round_limit` to override the profile's round budget. Set `check=true` to
+validate inputs and return the search settings without launching simulations.
+The full run writes a report after each completed grid.
 """
-function grid_warmup(profile::AbstractString; check::Bool=false)
+function grid_warmup(profile::AbstractString; check::Bool=false,
+                      initial_relative_step::Union{Nothing,Real}=nothing,
+                      round_limit::Union{Nothing,Int}=nothing)
     fit = load_fit_config(profile)
     evaluator, parameters, options = fit.evaluator, fit.parameters, fit.options
     config = evaluator.config
@@ -199,18 +216,22 @@ function grid_warmup(profile::AbstractString; check::Bool=false)
     observed = _grid_observed(evaluator.targets, horizon)
     fixed_multipliers = _saxony_baseline_multipliers(evaluator.base, "grid warmup")
     baseline = [_get_path(evaluator.base, evaluator.parameter_paths[p.name]) for p in parameters]
-    for (p, value) in zip(parameters, baseline)
+    initial_step = initial_relative_step === nothing ? GRID_INITIAL_STEP : _grid_step_units(initial_relative_step)
+    relative_step = initial_step * GRID_MIN_RELATIVE_STEP
+    initial_levels = [[_grid_value(b, x) for x in (-initial_step, 0, initial_step)] for b in baseline]
+    for (p, (lower, center, upper)) in zip(parameters, initial_levels)
         evaluator.parameter_paths[p.name] == GRID_PATHS[3] || p.upper <= 1 ||
             throw(ArgumentError("$(p.name) is a probability and its upper bound must be ≤ 1"))
-        value > 0 && p.lower <= 0.95 * value < value < 1.05 * value <= p.upper ||
-            throw(ArgumentError("$(p.name) bounds must contain its baseline and exact ±5% levels"))
+        center > 0 && p.lower <= lower < center < upper <= p.upper ||
+            throw(ArgumentError("$(p.name) bounds must contain its baseline and both grid levels at step $relative_step"))
     end
-    max_rounds = options.max_rounds_per_horizon
+    max_rounds = something(round_limit, options.max_rounds_per_horizon)
+    max_rounds > 0 || throw(ArgumentError("grid round limit must be positive"))
     settings = (; horizon, seed, observed, fixed_multipliers,
                  mild_detection_delay=get(evaluator.base, "mild_detection_delay", nothing),
-                 parameters=[(; name=p.name, path=evaluator.parameter_paths[p.name], p.lower, p.upper,
-                     levels=[_grid_value(b, x) for x in (-GRID_INITIAL_STEP, 0, GRID_INITIAL_STEP)])
-                     for (p, b) in zip(parameters, baseline)],
+                 parameters=[(; name=p.name, path=evaluator.parameter_paths[p.name], p.lower, p.upper, levels)
+                     for (p, levels) in zip(parameters, initial_levels)],
+                 initial_relative_step=relative_step,
                  preferred_relative_errors=GRID_PREFERRED, maximum_relative_errors=GRID_MAX_ERROR,
                  household_attack_target=0.25, household_attack_band=GRID_ATTACK_BAND,
                  household_attack_rate_method=HOUSEHOLD_ATTACK_RATE_METHOD,
@@ -246,7 +267,7 @@ function grid_warmup(profile::AbstractString; check::Bool=false)
     fit.execution.progress && println(stderr, "Grid warmup day=$horizon seed=$seed report=$report")
     sensitivity = Ref{Any}(nothing)
     function on_round(archive, rounds, selected, stop_reason)
-        sensitivity[] === nothing && (sensitivity[] = _grid_sensitivity(archive, parameters))
+        sensitivity[] === nothing && (sensitivity[] = _grid_sensitivity(archive, parameters; initial_step))
         rows = sort!(collect(values(archive)); by=row -> (row.round, row.point))
         mktemp(output) do temporary, io
             JSON.print(io, (; settings..., stop_reason, launcher_calls=length(rows), rounds,
@@ -257,7 +278,7 @@ function grid_warmup(profile::AbstractString; check::Bool=false)
             Base.Filesystem.rename(temporary, report)
         end
     end
-    result = _grid_rounds(evaluate, allowed, max_rounds, options.survivors; on_round)
+    result = _grid_rounds(evaluate, allowed, max_rounds, options.survivors; initial_step, on_round)
     starts = [row.config_path for row in result.selected]
     (; report, result.stop_reason, rounds=length(result.rounds), launcher_calls=length(result.archive),
        starts, acceptable_starts=count(row -> row.acceptable, result.selected),
