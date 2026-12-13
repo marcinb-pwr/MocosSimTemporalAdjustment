@@ -168,6 +168,7 @@ struct LauncherEvaluator
     targets::Vector{MetricTarget}
     smoothing_days::Int
     active_processes::IdDict{Task,Any}
+    active_slurm_jobs::Dict{String,SlurmOptions}
 end
 
 function LauncherEvaluator(config::LauncherConfig, parameter_paths::AbstractDict,
@@ -200,7 +201,8 @@ function LauncherEvaluator(config::LauncherConfig, parameter_paths::AbstractDict
     end
     integers = Set(Symbol.(integer_parameters))
     issubset(integers, Set(keys(paths))) || throw(ArgumentError("unknown integer parameter"))
-    LauncherEvaluator(config, base, paths, integers, targets, smoothing_days, IdDict{Task,Any}())
+    LauncherEvaluator(config, base, paths, integers, targets, smoothing_days,
+                      IdDict{Task,Any}(), Dict{String,SlurmOptions}())
 end
 
 function _cancel_evaluations(evaluator::LauncherEvaluator)
@@ -210,6 +212,14 @@ function _cancel_evaluations(evaluator::LauncherEvaluator)
         catch
             # A process may exit between the check and kill. Its worker owns wait/cleanup.
         end
+    end
+    for (jobid, options) in collect(evaluator.active_slurm_jobs)
+        try
+            run(Cmd([options.cancel_command, jobid]))
+        catch err
+            @warn "Failed to cancel Slurm array" jobid err
+        end
+        delete!(evaluator.active_slurm_jobs, jobid)
     end
     nothing
 end
@@ -433,11 +443,223 @@ end
 
 function (evaluator::LauncherEvaluator)(values, horizon, seed)
     _run_launcher(evaluator, values, horizon, seed) do report, daily_path
-        result = score_daily(daily_path, evaluator.targets, horizon;
-            smoothing_days=evaluator.smoothing_days, expected_trajectories=evaluator.config.num_trajectories,
-            report_dark_figure=true)
-        report["metrics"] = result.components
-        report["dark_figure"] = Dict(String(key) => value for (key, value) in pairs(result.dark_figure))
-        result.score
+        _score_launcher_output(evaluator, report, daily_path, horizon)
     end
+end
+
+function _score_launcher_output(evaluator::LauncherEvaluator, report, daily_path, horizon)
+    result = score_daily(daily_path, evaluator.targets, horizon;
+        smoothing_days=evaluator.smoothing_days,
+        expected_trajectories=evaluator.config.num_trajectories,
+        report_dark_figure=true)
+    report["metrics"] = result.components
+    report["dark_figure"] = Dict(String(key) => value for (key, value) in pairs(result.dark_figure))
+    result.score
+end
+
+function _slurm_command(command::AbstractString, args...)
+    Cmd(String[String(command); (String(arg) for arg in args)...])
+end
+
+function _read_slurm_worker_status(directory::AbstractString)
+    path = joinpath(directory, "worker_status.json")
+    isfile(path) || return nothing
+    try
+        status = JSON.parsefile(path)
+        get(status, "status", nothing) in ("completed", "failed") ||
+            return Dict{String,Any}("status" => "failed", "error" => "invalid worker status artifact")
+        status
+    catch err
+        Dict{String,Any}("status" => "failed",
+            "error" => "cannot read worker status: $(sprint(showerror, err))")
+    end
+end
+
+function _score_slurm_run(evaluator::LauncherEvaluator, directory::AbstractString,
+                          values, horizon::Int, seed::Int, worker_status)
+    daily_path = joinpath(directory, "output_daily.jld2")
+    status = worker_status === nothing ?
+        Dict{String,Any}("status" => "failed", "error" => "Slurm task ended without a worker status artifact") :
+        worker_status
+    report = Dict{String,Any}(
+        "status" => "failed", "score" => nothing, "horizon" => horizon, "seed" => seed,
+        "fitted_parameters" => Dict(String(k) => v for (k, v) in values),
+        "working_directory" => evaluator.config.project_dir,
+        "timeout_seconds" => evaluator.config.timeout_seconds,
+        "timed_out" => get(status, "timed_out", false),
+        "exit_code" => get(status, "exit_code", nothing),
+        "command" => get(status, "command", String[]),
+        "stdout" => joinpath(directory, "stdout.log"),
+        "stderr" => joinpath(directory, "stderr.log"))
+    score = Inf
+    try
+        get(status, "status", "failed") == "completed" ||
+            error(get(status, "error", "Slurm launcher failed"))
+        isfile(daily_path) || error("launcher daily output is missing")
+        score = _score_launcher_output(evaluator, report, daily_path, horizon)
+        isfinite(score) || error("nonfinite score")
+        report["score"] = score
+        report["status"] = "completed"
+    catch err
+        err isa InterruptException && rethrow()
+        report["error"] = sprint(showerror, err)
+    finally
+        _write_json(joinpath(directory, "evaluation.json"), report)
+    end
+    score
+end
+
+function _slurm_array_active(options::SlurmOptions, jobid::String)
+    output = read(_slurm_command(options.queue_command, "-h", "-j", jobid, "-o", "%i"), String)
+    !isempty(strip(output))
+end
+
+function _evaluate_candidates_slurm(evaluator, proposals, horizon, seeds, execution::ExecutionOptions;
+                                    round::Int=1, max_rounds::Int=1, regularizer=(v,h)->0.0,
+                                    min_successful_replicates::Int=length(seeds))
+    evaluator isa LauncherEvaluator ||
+        throw(ArgumentError("execution.backend = \"slurm\" requires a LauncherEvaluator"))
+    isempty(proposals) && return Candidate[]
+    isempty(seeds) && throw(ArgumentError("Slurm candidate arrays require at least one seed"))
+
+    config = evaluator.config
+    slurm = execution.slurm
+    run_root = mktempdir(mkpath(config.output_dir);
+        prefix="slurm_day_$(horizon)_round_$(round)_")
+    logs_dir = mkpath(joinpath(run_root, "slurm_logs"))
+    list_file = joinpath(run_root, "candidate_list.txt")
+    worker_script = joinpath(dirname(@__DIR__), "scripts", "slurm_candidate_worker.sh")
+    isfile(worker_script) || throw(ArgumentError("Slurm worker script is missing: $worker_script"))
+
+    tasks = Tuple{Int,Int,Int,String}[]
+    scores = [fill(Inf, length(seeds)) for _ in proposals]
+    for (candidate_index, values) in enumerate(proposals), (seed_index, seed) in enumerate(seeds)
+        directory = joinpath(run_root,
+            "candidate_$(lpad(candidate_index, 4, '0'))_replicate_$(lpad(seed_index, 3, '0'))_seed_$(seed)")
+        mkpath(directory)
+        _write_json(joinpath(directory, "config_candidate.json"),
+                    render_candidate(evaluator, values, horizon, seed))
+        push!(tasks, (candidate_index, seed_index, seed, directory))
+    end
+    open(list_file, "w") do io
+        for (_, _, _, directory) in tasks
+            println(io, directory)
+        end
+    end
+
+    workers = min(execution.max_workers, length(tasks))
+    if execution.progress
+        println(stderr, "day=$horizon round=$round/$max_rounds workers=$workers ",
+                "candidates=$(length(proposals)) runs=$(length(tasks)) backend=slurm")
+    end
+    started = time()
+    completed = Ref(0)
+    failed = Ref(0)
+    last_report = Ref(started)
+    function record_score(score)
+        completed[] += 1
+        isfinite(score) || (failed[] += 1)
+        now = time()
+        if execution.progress && (completed[] == 1 || completed[] == length(tasks) ||
+                                  now - last_report[] >= execution.progress_interval_seconds)
+            elapsed = max(now - started, 0.0)
+            remaining = elapsed / completed[] * (length(tasks) - completed[])
+            println(stderr, "day=$horizon round=$round/$max_rounds ",
+                    "completed=$(completed[])/$(length(tasks)) failed=$(failed[]) ",
+                    "elapsed_minutes=$(Base.round(elapsed / 60; digits=1)) ",
+                    "eta_minutes=$(Base.round(remaining / 60; digits=1)) backend=slurm")
+            last_report[] = now
+        end
+    end
+
+    array = "0-$(length(tasks)-1)%$(workers)"
+    output_log = joinpath(logs_dir, "slurm_%A_%a.out")
+    error_log = joinpath(logs_dir, "slurm_%A_%a.err")
+    submit_args = String["--parsable"]
+    append!(submit_args, slurm.sbatch_args)
+    append!(submit_args, ["--cpus-per-task=$(slurm.cpus_per_task)",
+        "--mem=$(slurm.memory)", "--time=$(slurm.time_limit)", "--array=$array",
+        "--export=ALL", "--chdir=$(config.project_dir)",
+        "--output=$output_log", "--error=$error_log",
+        worker_script, config.julia_bin, list_file, config.julia_bin,
+        config.project_dir, config.advanced_cli, string(config.timeout_seconds),
+        string(config.threads), string(config.compiled_modules), string(config.write_summary)])
+    command = _slurm_command(slurm.submit_command, submit_args...)
+    raw_jobid = strip(read(command, String))
+    isempty(raw_jobid) && error("sbatch returned an empty job ID")
+    jobid = first(split(raw_jobid, ';'))
+    evaluator.active_slurm_jobs[jobid] = slurm
+
+    seen = falses(length(tasks))
+    function collect_ready!()
+        for task_index in eachindex(tasks)
+            seen[task_index] && continue
+            candidate_index, seed_index, seed, directory = tasks[task_index]
+            worker_status = _read_slurm_worker_status(directory)
+            worker_status === nothing && continue
+            score = _score_slurm_run(evaluator, directory,
+                proposals[candidate_index], horizon, seed, worker_status)
+            scores[candidate_index][seed_index] = score
+            seen[task_index] = true
+            record_score(score)
+        end
+        nothing
+    end
+    function fail_pending!(message)
+        for task_index in eachindex(tasks)
+            seen[task_index] && continue
+            candidate_index, seed_index, seed, directory = tasks[task_index]
+            status = Dict{String,Any}("status" => "failed", "error" => message)
+            score = _score_slurm_run(evaluator, directory,
+                proposals[candidate_index], horizon, seed, status)
+            scores[candidate_index][seed_index] = score
+            seen[task_index] = true
+            record_score(score)
+        end
+        nothing
+    end
+
+    try
+        deadline = time() + slurm.wait_timeout_seconds
+        while !all(seen)
+            collect_ready!()
+            all(seen) && break
+            if time() >= deadline
+                try
+                    run(_slurm_command(slurm.cancel_command, jobid))
+                catch err
+                    @warn "Failed to cancel timed-out Slurm array" jobid err
+                end
+                fail_pending!("Slurm candidate array exceeded wait_timeout_seconds")
+                break
+            end
+            if !_slurm_array_active(slurm, jobid)
+                collect_ready!()
+                if !all(seen)
+                    sleep(min(max(slurm.poll_interval_seconds, 1.0), 5.0))
+                    collect_ready!()
+                end
+                all(seen) || fail_pending!("Slurm array ended without a worker status artifact")
+                break
+            end
+            sleep(slurm.poll_interval_seconds)
+        end
+    catch err
+        try
+            run(_slurm_command(slurm.cancel_command, jobid))
+        catch cancel_error
+            @warn "Failed to cancel Slurm array after controller error" jobid cancel_error
+        end
+        rethrow()
+    finally
+        delete!(evaluator.active_slurm_jobs, jobid)
+    end
+
+    [begin
+        replicate_scores = scores[index]
+        successful = filter(isfinite, replicate_scores)
+        score = length(successful) >= min_successful_replicates ?
+            median(successful) + regularizer(proposals[index], horizon) : Inf
+        Candidate(copy(proposals[index]), score, horizon, replicate_scores)
+    end for index in eachindex(proposals)]
 end

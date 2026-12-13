@@ -28,6 +28,7 @@ end
 
 include("launcher.jl")
 include("execution.jl")
+include("slurm_execution.jl")
 include("temporal.jl")
 include("temporal_controls.jl")
 include("temporal_boundaries.jl")

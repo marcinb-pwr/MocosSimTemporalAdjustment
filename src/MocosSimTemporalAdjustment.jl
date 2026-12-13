@@ -9,7 +9,7 @@ using JLD2
 using LinearAlgebra
 using TOML
 
-export Parameter, TemporalParameter, TemporalControls, SearchOptions, ExecutionOptions, Candidate, temporal_search, load_checkpoint,
+export Parameter, TemporalParameter, TemporalControls, SearchOptions, ExecutionOptions, SlurmOptions, Candidate, temporal_search, load_checkpoint,
        day_horizons, LauncherConfig, MetricTarget, LauncherEvaluator,
        load_observations, score_daily, render_candidate, fit_launcher, load_fit_config, validate_launcher,
        benchmark_launcher, grid_warmup

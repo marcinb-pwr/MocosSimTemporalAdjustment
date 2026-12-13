@@ -60,6 +60,16 @@ function load_fit_config(path::AbstractString)
             throw(ArgumentError("use execution.batch_size OR execution.max_workers, not both"))
         execution_config["max_workers"] = pop!(execution_config, "batch_size")
     end
+    slurm_config = pop!(execution_config, "slurm", Dict{String,Any}())
+    slurm_config isa AbstractDict ||
+        throw(ArgumentError("execution.slurm must be a table"))
+    _reject_unknown(slurm_config, fieldnames(SlurmOptions), "execution.slurm")
+    slurm = SlurmOptions(; (Symbol(k) => v for (k,v) in slurm_config)...)
+    backend = pop!(execution_config, "backend", "local")
+    backend isa AbstractString ||
+        throw(ArgumentError("execution.backend must be \"local\" or \"slurm\""))
+    execution_config["backend"] = Symbol(backend)
+    execution_config["slurm"] = slurm
     _reject_unknown(execution_config, fieldnames(ExecutionOptions), "execution")
     get!(execution_config, "progress", true)
     execution = ExecutionOptions(; (Symbol(k) => v for (k,v) in execution_config)...)

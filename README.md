@@ -248,6 +248,45 @@ round, using the same rules as sequential execution. It changes wall time, not
 the number of candidate simulations. Every invocation still starts a fresh
 launcher process, so Julia startup and compilation costs remain.
 
+### Dispatch candidate evaluations with Slurm
+
+The default backend remains local. To submit each candidate evaluation as a
+Slurm array task, configure the fit profile:
+
+```toml
+[execution]
+backend = "slurm"
+max_workers = 8
+progress = true
+
+[execution.slurm]
+cpus_per_task = 1
+memory = "20G" # per array task; set this to the cluster's measured requirement
+time_limit = "01:15:00"
+poll_interval_seconds = 10.0
+# Pass site-specific options as individual argv entries.
+sbatch_args = ["--account=YOUR_ACCOUNT", "--partition=YOUR_PARTITION"]
+# Optional controller-side deadline; omit it to wait for Slurm terminal status.
+# wait_timeout_seconds = 7200.0
+```
+
+Run `fit_launcher.jl` from a controller job submitted to Slurm, rather than
+from a login node unless local policy permits it. The controller submits one
+array per candidate batch, throttled to `max_workers`; each task runs one
+candidate/seed simulation. It reads the resulting JLD2 files and performs
+scoring itself. `cpus_per_task`, `memory`, and `time_limit` apply to every array
+task, so total requested resources scale with the array concurrency.
+
+The controller and compute nodes must see the repository, launcher project,
+candidate work directories, observations, and baseline input files at the same
+paths. The worker requires `bash` and a Julia executable available at the
+configured path. Instantiate both Julia project environments once before
+submission; array tasks must not mutate a shared package depot. `sbatch`,
+`squeue`, and `scancel` must be available to the controller. Slurm arrays and
+outputs are isolated under a unique subdirectory of the configured
+`launcher.output_dir`; worker statuses are written atomically so the controller
+can detect failed or interrupted tasks.
+
 Execution settings are separate from the serialized `SearchOptions`: existing
 stage checkpoints remain readable, and the worker count may change on resume.
 The current process cannot switch to the new queue live. To preserve a long
