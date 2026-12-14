@@ -1,0 +1,89 @@
+# Joint search around dec14.json with the calendar and temporal vectors fixed.
+[launcher]
+project_dir = "${MOCOSSIM_LAUNCHER_DIR}"
+base_config = "dec14.json"
+output_dir = "../runs/dec14-start"
+threads = 1
+num_trajectories = 1
+timeout_seconds = 7200.0
+compiled_modules = true
+write_summary = false
+
+[execution]
+backend = "slurm"
+max_workers = 6
+progress = true
+progress_interval_seconds = 30.0
+
+[execution.slurm]
+cpus_per_task = 1
+memory = "6G"
+time_limit = "02:15:00"
+poll_interval_seconds = 10.0
+# sbatch_args = ["--account=YOUR_ACCOUNT", "--partition=YOUR_PARTITION"]
+
+[search]
+# Use the first two horizons to screen, and all three to validate.
+horizons = [60, 298, 360]
+# Half of the joint draws are within 10% of the baseline. The rest span the bounds below.
+random_starts = 16
+initial_radius = 0.10
+survivors = 3
+repetitions = 2
+min_successful_replicates = 2
+seed = 2026121401
+
+[starting_point]
+validation_repetitions = 3
+# Minimum paired-median loss reduction at the last screening horizon.
+minimum_improvement = 0.02
+# Allowed loss increase at any validation horizon, relative to its paired control.
+max_score_regression = 0.03
+relative_count_allowance = 0.05
+fit_profile = "dec14.toml"
+
+[starting_point.count_floors]
+daily_detections = 150
+daily_deaths = 20
+
+[scoring]
+smoothing_days = 7
+recent_days = 28
+recent_weight = 0.25
+bias_weight = 0.35
+recent_scale_floor_fraction = 0.25
+
+[[metrics]]
+name = "daily_detections"
+file = "../gt/daily_age_total_detections.csv"
+weight = 1.0
+
+[[metrics]]
+name = "daily_deaths"
+file = "../gt/daily_age_total_deaths.csv"
+weight = 1.0
+
+[[parameters]]
+path = "transmission_probabilities.age_coupling_param"
+lower = 0.43
+upper = 0.59
+
+[[parameters]]
+path = "transmission_probabilities.household"
+lower = 0.18
+upper = 0.31
+
+[[parameters]]
+path = "transmission_probabilities.class"
+lower = 0.14
+upper = 0.36
+
+[[parameters]]
+path = "mild_detection_prob"
+lower = 0.105
+upper = 0.20
+
+[[parameters]]
+path = "contact_tracing.probability"
+lower = 0.20
+upper = 0.45

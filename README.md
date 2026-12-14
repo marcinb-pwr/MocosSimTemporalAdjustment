@@ -47,7 +47,8 @@ julia --project=MocosSimTemporalAdjustment MocosSimTemporalAdjustment/scripts/sm
 
 The [Dec14 calibration notes](docs/dec14-calibration.md) cover the Dec2 and
 Dec3 run comparison, the autonomous 730-day fit with adaptive thresholds,
-paired sensitivity screening, seed validation and Slurm.
+paired sensitivity screening, the [Slurm starting point search](docs/dec14-calibration.md#slurm-starting-point-search)
+and seed validation.
 
 From the optimizer repository root, use Julia 1.7.0 and Git LFS. Create a
 dedicated launcher checkout so the model pin applies to its own Julia project.

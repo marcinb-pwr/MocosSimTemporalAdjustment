@@ -234,15 +234,16 @@ julia --project=. scripts/screen_launcher.jl experiments/dec14_sensitivity.toml 
 julia --project=. scripts/screen_launcher.jl experiments/dec14_sensitivity.toml
 ```
 
-The full screen schedules 150 launches. Set `execution.backend = "slurm"`
+The full screen schedules 150 launches in a single round (25 configurations,
+three seeds and two horizons). Set `execution.backend = "slurm"`
 in the sensitivity profile to use the same throttled arrays as the fit.
 The screen saves a report per horizon under `runs/dec14_sensitivity/`, with
 raw replicate scores and per-seed deltas from the control. A negative delta
 lowers the data score. At least two successful pairs are needed for a median
 delta. Each launch also saves `evaluation.json` with the signed case and
 death residuals and the simulated dark figure. Compare the signed residuals
-before promoting a candidate, then check selected joint changes with fresh
-seeds and a later held-out interval.
+before interpreting a change. The starting point search below tests joint
+changes and validates candidates separately.
 
 ### Pilot results
 
@@ -283,6 +284,67 @@ Sustaining tracing lowered the recent dark figure from 4.08 to 3.27 on the
 first seed, with little change in the data score. The recent dark figure
 mixes ascertainment, infection-to-detection lag and changing incidence.
 The change in that ratio alone gives little evidence about fit quality.
+
+## Slurm starting point search
+
+The one-at-a-time screen measures the response at its specified steps. A
+small response can reflect weak sensitivity at the baseline or a step that
+misses a nonlinear response. The late Dec3 replays also show that a change
+can improve detections while increasing the death residual. The Dec2
+cumulative residuals motivate checking each outcome's count bias separately.
+
+`experiments/dec14_start.toml` tests 16 joint changes to community, household
+and class transmission, mild detection and tracing. Eight draws use ranges
+within 10% of the baseline values. Eight span the parameter bounds in the
+profile. Within each set, a Latin hypercube samples different parts of each
+parameter range. The experiment keeps the Saxony school calendar, import
+schedule, severity settings and temporal modulation vectors from
+`dec14.json`.
+
+| Phase | Simulation count |
+|---|---:|
+| Screen `dec14.json` and 16 alternatives on two paired seeds at days 60 and 298 | 68 |
+| Validate the control and up to three finalists on three fresh paired seeds at days 60, 298 and 360 | Up to 36 |
+| Total | Up to 104 |
+
+Each horizon is a separate launcher run. The screen ranks candidates on
+their paired losses relative to the control at both horizons and prefers
+candidates within the relative count and score margins. Validation evaluates
+the same parameter values. At day 360 it scores days 333–360, with the
+seven-day smoother using days from 327 onward. Days 60 and 298 use the same
+data score as the screen.
+
+The validated starting point must reduce the paired median day-298 loss by
+at least 0.02 and improve it on at least two fresh seeds. The median loss
+increase at each horizon may be at most 0.03. For detections and deaths
+separately, validation compares the absolute signed count bias on each
+paired seed. The median added count error in each window may be at most
+5% of its observed total or the configured count floor, whichever is
+larger. The windows are cumulative and recent at days 60 and 298 and recent
+at day 360. Dark figure estimates remain available in the simulation
+reports as a diagnostic.
+
+With the [bundled Saxony setup](../README.md#set-up-the-bundled-saxony-profiles)
+in place, preflight from the optimizer repository root and submit the
+controller. Add any cluster account and partition options to both the
+controller command and `execution.slurm.sbatch_args`.
+
+```bash
+julia --startup-file=no --project=. scripts/search_starting_point.jl experiments/dec14_start.toml --check
+sbatch --job-name=dec14-start --cpus-per-task=1 --mem=4G --time=1-00:00:00 \
+  --wrap='julia --startup-file=no --project=. scripts/search_starting_point.jl experiments/dec14_start.toml'
+```
+
+The profile defaults to at most six simultaneous array tasks at 6 GiB per
+task. It stores daily results and logs under `runs/dec14-start/`. Each run
+writes `screen_result.json` and `starting_point_result.json` with horizon,
+seed and signed residual evidence. A validated winner produces
+`starting_config.json` and `fit_from_start.toml` in the same directory.
+Pass the latter to `scripts/fit_launcher.jl` to fit the 730 days with the
+adaptive settings from `dec14.toml`. If no variant meets the criteria, the
+report retains the original control. A result of `insufficient_pairs`
+signals failed or missing evaluations and exits the controller with
+status 1.
 
 ## Cumulative checkpoints and adaptive tolerance
 

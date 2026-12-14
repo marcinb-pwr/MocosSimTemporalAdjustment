@@ -1,0 +1,278 @@
+function _starting_design(rng, parameters, center, integers, count, radius)
+    points = [Dict{Symbol,Float64}() for _ in 1:count]
+    for p in parameters
+        nominal = center[p.name]
+        width = radius * (nominal > 0 ? nominal : p.upper - p.lower)
+        lower = max(p.lower, nominal - width)
+        upper = min(p.upper, nominal + width)
+        low, high = _unit(p, lower), _unit(p, upper)
+        for (i, stratum) in enumerate(randperm(rng, count))
+            unit = low + (high - low) * ((stratum - 0.5) / count)
+            value = clamp(_value(p, unit), p.lower, p.upper)
+            points[i][p.name] = p.name in integers ?
+                clamp(round(value), ceil(p.lower), floor(p.upper)) : value
+        end
+    end
+    points
+end
+
+function _starting_point_plan(path)
+    raw = TOML.parsefile(path)
+    settings = pop!(raw, "starting_point", nothing)
+    settings isa AbstractDict || throw(ArgumentError("provide a [starting_point] table"))
+    _reject_unknown(settings, ("validation_repetitions", "minimum_improvement",
+        "max_score_regression", "relative_count_allowance", "count_floors", "fit_profile"),
+        "starting_point")
+    fit = _load_fit_config(path, raw)
+    evaluator, options = fit.evaluator, fit.options
+    isempty(fit.temporal) && fit.checkpoint_policy === nothing ||
+        throw(ArgumentError("starting point search needs fixed temporal modulations and scalar parameters"))
+    for mapping in values(evaluator.parameter_paths)
+        first(_path_parts(mapping)) in ("infection_modulation", "mild_detection_modulation",
+            "tracing_modulation") && throw(ArgumentError("starting point search keeps $mapping fixed"))
+        startswith(mapping, "household_params.holidays_start_stop[") &&
+            throw(ArgumentError("starting point search keeps the school calendar fixed"))
+    end
+    length(options.horizons) >= 3 ||
+        throw(ArgumentError("provide at least two screening horizons and a later validation horizon"))
+    recent = evaluator.scoring.recent_days
+    recent > 0 && first(options.horizons) >= recent ||
+        throw(ArgumentError("each starting point horizon needs a complete recent scoring window"))
+    options.horizons[end] - options.horizons[end-1] >= recent + evaluator.smoothing_days - 1 ||
+        throw(ArgumentError("validation window, including smoothing, must follow the screening horizons"))
+    for target in evaluator.targets, day in options.horizons
+        first_needed = max(1, day - recent - evaluator.smoothing_days + 2)
+        day <= length(target.observed) && all(!ismissing, view(target.observed, first_needed:day)) ||
+            throw(ArgumentError("$(target.name) needs observed days $first_needed to $day"))
+    end
+    repetitions = get(settings, "validation_repetitions", 3)
+    repetitions isa Int && repetitions > 0 ||
+        throw(ArgumentError("validation_repetitions must be a positive integer"))
+    minimum_improvement = get(settings, "minimum_improvement", 0.02)
+    max_score_regression = get(settings, "max_score_regression", 0.03)
+    relative_count_allowance = get(settings, "relative_count_allowance", 0.05)
+    all(x -> x isa Real && isfinite(x) && x >= 0,
+        (minimum_improvement, max_score_regression, relative_count_allowance)) ||
+        throw(ArgumentError("starting point margins must be finite and nonnegative"))
+    minimum_improvement > 0 || throw(ArgumentError("minimum_improvement must be positive"))
+    floors = get(settings, "count_floors", Dict{String,Float64}())
+    floors isa AbstractDict || throw(ArgumentError("count_floors must be a table by metric"))
+    _reject_unknown(floors, getfield.(evaluator.targets, :name), "starting_point.count_floors")
+    all(x -> x isa Real && isfinite(x) && x >= 0, values(floors)) ||
+        throw(ArgumentError("count floors must be finite and nonnegative"))
+    center = Dict(p.name => Float64(_get_path(evaluator.base, evaluator.parameter_paths[p.name]))
+                  for p in fit.parameters)
+    integers = evaluator.integer_parameters
+    for p in fit.parameters
+        p.lower <= center[p.name] <= p.upper &&
+            (!(p.name in integers) || isinteger(center[p.name])) ||
+            throw(ArgumentError("baseline value for $(p.name) is outside the search bounds or nonintegral"))
+    end
+
+    rng = MersenneTwister(options.seed)
+    seeds = Int[]
+    while length(seeds) < options.repetitions + repetitions
+        seed = rand(rng, 1:typemax(Int32))
+        seed in seeds || push!(seeds, seed)
+    end
+    nlocal = options.random_starts ÷ 2
+    near = _starting_design(rng, fit.parameters, center, integers, nlocal, options.initial_radius)
+    broad = _starting_design(rng, fit.parameters, center, integers, options.random_starts - nlocal, Inf)
+    proposals = unique(vcat([center], near, broad))
+    length(proposals) > 1 || throw(ArgumentError("the design produced no alternative to the baseline"))
+    screen_seeds = seeds[1:options.repetitions]
+    validation_seeds = seeds[options.repetitions+1:end]
+    screen_horizons = options.horizons[1:end-1]
+    validation_horizons = options.horizons
+    screen_pairs = something(fit.min_successful_replicates, length(screen_seeds))
+    validation_pairs = repetitions ÷ 2 + 1
+    max_screen = length(proposals) * length(screen_seeds) * length(screen_horizons)
+    max_validation = (1 + min(options.survivors, length(proposals)-1)) *
+        length(validation_seeds) * length(validation_horizons)
+
+    next_profile = nothing
+    if haskey(settings, "fit_profile")
+        next_path = _config_path(dirname(abspath(path)), settings["fit_profile"])
+        next_fit = load_fit_config(next_path)
+        next_fit.evaluator.config.base_config == evaluator.config.base_config ||
+            throw(ArgumentError("fit_profile must use the same baseline as the starting point search"))
+        next_profile = (; path=next_path, config=next_fit.evaluator.config)
+    end
+    (; fit, proposals, screen_seeds, validation_seeds, screen_horizons, validation_horizons,
+       screen_pairs, validation_pairs, minimum_improvement, max_score_regression,
+       relative_count_allowance, floors, max_screen, max_validation, next_profile)
+end
+
+function _starting_holdout_score(report, evaluator)
+    sum(evaluator.targets) do target
+        metric = report["metrics"][target.name]["recent"]
+        target.weight * (metric["score"] +
+            evaluator.scoring.bias_weight * abs(metric["normalized_signed_bias"]))
+    end / sum(t.weight for t in evaluator.targets)
+end
+
+function _starting_count_comparison(plan, target, paired, window)
+    component(report) = report["metrics"][target.name]
+    period(report) = window === :recent ? component(report)["recent"] : component(report)
+    observed = sum(Float64(target.observed[d]) for d in period(first(first(paired)))["days"])
+    control = [period(c)["cumulative_count_error"] for (c, _) in paired]
+    trial = [period(t)["cumulative_count_error"] for (_, t) in paired]
+    added_error = median(abs.(trial) .- abs.(control))
+    allowance = max(plan.relative_count_allowance * observed, get(plan.floors, target.name, 1.0))
+    (; metric=target.name, window, observed, control_signed_error=median(control),
+       candidate_signed_error=median(trial), added_error, allowance)
+end
+
+function _starting_comparison(plan, reports, values, seeds, horizon, minimum_pairs)
+    evaluator = plan.fit.evaluator
+    holdout = horizon == last(plan.validation_horizons)
+    score(report) = holdout ? _starting_holdout_score(report, evaluator) : report["score"]
+    control = first(plan.proposals)
+    pairs = [get(reports, (seed, control), nothing) => get(reports, (seed, values), nothing)
+             for seed in seeds]
+    deltas = [c === nothing || t === nothing ? nothing : score(t) - score(c) for (c,t) in pairs]
+    paired = filter(p -> first(p) !== nothing && last(p) !== nothing, pairs)
+    pair_count = length(paired)
+    enough_pairs = pair_count >= minimum_pairs
+    count_errors = if enough_pairs
+        windows = holdout ? (:recent,) : (:prefix, :recent)
+        [_starting_count_comparison(plan, target, paired, window)
+         for target in evaluator.targets for window in windows]
+    else
+        []
+    end
+    (; horizon, paired_seeds=seeds[findall(!isnothing, deltas)], deltas, enough_pairs,
+       median_delta=enough_pairs ? median(filter(!isnothing, deltas)) : nothing, count_errors)
+end
+
+function _starting_reports(directory)
+    reports = Dict{Tuple{Int,Dict{Symbol,Float64}},Dict{String,Any}}()
+    for (root, _, files) in walkdir(directory)
+        "evaluation.json" in files || continue
+        report = JSON.parsefile(joinpath(root, "evaluation.json"))
+        report["status"] == "completed" || continue
+        values = Dict(Symbol(k) => Float64(v) for (k,v) in report["fitted_parameters"])
+        reports[(report["seed"], values)] = report
+    end
+    reports
+end
+
+function _starting_stage(plan, indices, horizons, seeds, minimum_pairs, directory)
+    proposals = plan.proposals[indices]
+    base = plan.fit.evaluator
+    by_day = map(horizons) do day
+        original = base.config
+        output = joinpath(directory, "day_$day")
+        config = LauncherConfig(; (k => (k === :output_dir ? output : getfield(original, k))
+                                    for k in fieldnames(LauncherConfig))...)
+        evaluator = _with_launcher_config(base, config)
+        _evaluate_candidates(evaluator, proposals, day, seeds, plan.fit.execution;
+                             min_successful_replicates=minimum_pairs)
+        reports = _starting_reports(output)
+        [_starting_comparison(plan, reports, values, seeds, day, minimum_pairs) for values in proposals]
+    end
+    [begin
+        evidence = [day[i] for day in by_day]
+        complete = all(e -> e.enough_pairs, evidence)
+        (; index, values=proposals[i], evidence, complete,
+           average_delta=complete ? mean(e.median_delta for e in evidence) : nothing)
+     end for (i, index) in enumerate(indices)]
+end
+
+_starting_regression(plan, evidence) =
+    evidence.median_delta > plan.max_score_regression ||
+    any(c -> c.added_error > c.allowance, evidence.count_errors)
+
+function _starting_validated(plan, row)
+    row.complete || return false
+    main = row.evidence[end-1]
+    main.median_delta <= -plan.minimum_improvement &&
+        count(d -> d !== nothing && d < 0, main.deltas) >= plan.validation_pairs &&
+        all(e -> !_starting_regression(plan, e), row.evidence)
+end
+
+function _starting_fit_profile(plan, directory, seed_path)
+    next = plan.next_profile
+    next === nothing && return nothing
+    raw = TOML.parsefile(next.path)
+    launcher = raw["launcher"]
+    for key in ("project_dir", "input_base_dir", "advanced_cli", "julia_bin")
+        launcher[key] = getfield(next.config, Symbol(key))
+    end
+    launcher["base_config"] = seed_path
+    launcher["output_dir"] = joinpath(directory, "fit")
+    search = get!(raw, "search", Dict{String,Any}())
+    search["checkpoint_dir"] = joinpath(launcher["output_dir"], "checkpoints")
+    for metric in raw["metrics"]
+        metric["file"] = _config_path(dirname(next.path), metric["file"])
+    end
+    execution = get!(raw, "execution", Dict{String,Any}())
+    execution["backend"] = String(plan.fit.execution.backend)
+    if plan.fit.execution.backend === :slurm
+        slurm = get!(execution, "slurm", Dict{String,Any}())
+        source = plan.fit.execution.slurm
+        for key in ("submit_command", "queue_command", "cancel_command", "sbatch_args")
+            slurm[key] = getfield(source, Symbol(key))
+        end
+        get!(slurm, "memory", source.memory)
+        get!(slurm, "time_limit", source.time_limit)
+    end
+    path = joinpath(directory, "fit_from_start.toml")
+    open(io -> TOML.print(io, raw), path, "w")
+    path
+end
+
+"""Screen joint scalar changes and validate shortlisted starting points on fresh seeds."""
+function search_starting_point(path::AbstractString; check::Bool=false)
+    plan = _starting_point_plan(path)
+    fit = plan.fit
+    println("Screen evaluates $(length(plan.proposals)) configurations including control × ",
+        "$(length(plan.screen_seeds)) paired seeds × $(length(plan.screen_horizons)) horizons ",
+        "$(plan.screen_horizons) = $(plan.max_screen) simulations")
+    println("Validation runs up to $(plan.max_validation) simulations on fresh seeds at ",
+        plan.validation_horizons, " with a recent-window holdout at day ", last(plan.validation_horizons))
+    println("Maximum $(plan.max_screen + plan.max_validation) simulations on the ", fit.execution.backend, " backend")
+    check && return plan
+
+    directory = mktempdir(mkpath(fit.evaluator.config.output_dir); prefix="start_", cleanup=false)
+    println("Starting point reports in ", directory)
+    screen = _starting_stage(plan, collect(eachindex(plan.proposals)), plan.screen_horizons,
+        plan.screen_seeds, plan.screen_pairs, joinpath(directory, "screen"))
+    shortlist = filter(r -> r.complete, screen[2:end])
+    sort!(shortlist; by=r -> (any(e -> _starting_regression(plan, e), r.evidence), r.average_delta))
+    resize!(shortlist, min(length(shortlist), fit.options.survivors))
+    _write_json(joinpath(directory, "screen_result.json"),
+        (; seeds=plan.screen_seeds, minimum_pairs=plan.screen_pairs, candidates=screen,
+           finalists=getfield.(shortlist, :index)))
+
+    validation = isempty(shortlist) ? [] :
+        _starting_stage(plan, vcat(1, getfield.(shortlist, :index)), plan.validation_horizons,
+            plan.validation_seeds, plan.validation_pairs, joinpath(directory, "validation"))
+    winners = filter(r -> r.index != 1 && _starting_validated(plan, r), validation)
+    sort!(winners; by=r -> (r.evidence[end-1].median_delta, r.average_delta))
+    winner = isempty(winners) ? nothing : first(winners)
+    status = if winner !== nothing
+        "validated"
+    elseif isempty(validation) || any(r -> !r.complete, validation)
+        "insufficient_pairs"
+    else
+        "control_retained"
+    end
+    seed_path = nothing
+    fit_profile = nothing
+    if winner !== nothing
+        seed_path = joinpath(directory, "starting_config.json")
+        _write_json(seed_path, _config_with_parameters(fit.evaluator, winner.values))
+        fit_profile = _starting_fit_profile(plan, directory, seed_path)
+    end
+    _write_json(joinpath(directory, "starting_point_result.json"),
+        (; status, profile=abspath(path), baseline=fit.evaluator.config.base_config,
+           selected_index=winner === nothing ? 1 : winner.index, seed_path, fit_profile,
+           planned_simulations=plan.max_screen + plan.max_validation,
+           scheduled_simulations=plan.max_screen + length(validation) *
+               length(plan.validation_horizons) * length(plan.validation_seeds),
+           seeds=plan.validation_seeds, minimum_pairs=plan.validation_pairs,
+           plan.minimum_improvement, plan.max_score_regression, candidates=validation,
+           passing_candidates=getfield.(winners, :index)))
+    (; status, directory, seed_path, fit_profile)
+end
