@@ -390,7 +390,10 @@ seed completed all nine launches and passed the nominal gate at 0.389, with
 a median data score of 0.380 over three seeds.
 In a two-seed Saxony pilot of autonomous mode, day 60 was confirmed with
 a score of 0.411 against a learned threshold of 0.433. The controller
-advanced to day 74 without a profile change.
+advanced to day 74 with a score of 0.264 against a learned threshold of
+0.272. Its median recent detection excess was 3,751 against an allowance
+of 3,230. The controller widened the search and then recorded the result
+as `needs_review` when the count checks remained outside their allowances.
 The day-730 adapter and fresh-seed validation pass with a launcher fixture.
 One Saxony control replay completed day 690 in about 14 minutes. The day-730
 control replay reached the 15-minute probe timeout. The bundled profile uses
