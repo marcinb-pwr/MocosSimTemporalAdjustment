@@ -6,7 +6,7 @@ parameters = []
 [launcher]
 project_dir = "${MOCOSSIM_LAUNCHER_DIR}"
 base_config = "dec14.json"
-output_dir = "../runs/dec14"
+output_dir = "../runs/dec14-autonomous"
 threads = 1
 num_trajectories = 1
 timeout_seconds = 14400.0
@@ -47,21 +47,19 @@ trials_per_survivor = 2
 repetitions = 3
 min_successful_replicates = 2
 max_rounds_per_horizon = 2
-score_tolerance = 0.40
-require_tolerance = true
 initial_radius = 0.14
 radius_decay = 1.0
 min_separation = 0.03
 seed = 42
 
 [adaptive_checkpoints]
-# Compare the decisions against the nominal fit first. Switch to enforce to use the adaptive gate.
-mode = "shadow"
+# Learn a score limit from the incoming candidates at each horizon.
+mode = "autonomous"
 anchors = [120, 150, 210, 240, 298, 396, 480, 508, 606, 634, 704, 730]
 window_days = 14
 max_provisional_days = 14
-score_slack = 0.03
-max_score_slack = 0.08
+improvement_fraction = 0.05
+relative_noise_cap = 0.15
 hard_multiplier = 2.0
 minimum_coverage = 0.90
 

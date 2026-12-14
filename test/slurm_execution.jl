@@ -98,5 +98,27 @@ printf '90001\n'
         @test loaded.execution.max_workers == 2
         @test loaded.execution.slurm.memory == "2G"
         @test loaded.execution.slurm.sbatch_args == ["--account=fixture"]
+
+        fail_once = raw"""set -eu
+marker="$(dirname "$0")/submitted-once"
+if [ ! -e "$marker" ]; then
+  touch "$marker"
+  exit 1
+fi
+"""
+        write(fake_sbatch, replace(read(fake_sbatch, String), "set -eu\n" => fail_once; count=1))
+        policy = MTA.AdaptiveCheckpoints(mode="autonomous", anchors=[2], window_days=1,
+            limits=Dict("daily_detections" => MTA.CountLimit(relative=0.2, floor=1)))
+        automatic = LauncherEvaluator(config,
+            Dict(:school => "transmission_probabilities.school"),
+            [MetricTarget("daily_detections", fill(0.25, 2); scale=1.)];
+            smoothing_days=1, checkpoint_policy=policy)
+        options = SearchOptions(horizons=[2], random_starts=1, survivors=1,
+            checkpoint_dir=joinpath(directory, "autonomous"))
+        best = first(temporal_search(automatic, [Parameter(:school, 0.1, 0.5)]; options,
+                                     execution, initial=[Dict(:school => 0.25)]))
+        @test iszero(best.score)
+        saved = load_checkpoint(joinpath(options.checkpoint_dir,"stage_001_day_2.jls"))
+        @test saved.accepted && length(saved.submission_errors) == length(saved.failed_batches) == 1
     end
 end

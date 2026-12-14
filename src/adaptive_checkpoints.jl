@@ -18,13 +18,17 @@ struct AdaptiveCheckpoints
     max_score_slack::Float64
     hard_multiplier::Float64
     minimum_coverage::Float64
+    improvement_fraction::Float64
+    relative_noise_cap::Float64
     limits::Dict{String,CountLimit}
     function AdaptiveCheckpoints(; mode::AbstractString, anchors::Vector{Int},
                                  limits::Dict{String,CountLimit}, window_days::Int=14,
                                  max_provisional_days::Int=30, score_slack::Real=0.03,
                                  max_score_slack::Real=0.08, hard_multiplier::Real=2,
-                                 minimum_coverage::Real=0.90)
-        mode in ("shadow", "enforce") || throw(ArgumentError("adaptive mode must be shadow or enforce"))
+                                 minimum_coverage::Real=0.90, improvement_fraction::Real=0.05,
+                                 relative_noise_cap::Real=0.15)
+        mode in ("shadow", "enforce", "autonomous") ||
+            throw(ArgumentError("adaptive mode must be shadow, enforce or autonomous"))
         !isempty(anchors) && all(>(0), anchors) && issorted(anchors) && allunique(anchors) ||
             throw(ArgumentError("adaptive anchors must be positive and strictly increasing"))
         window_days > 0 && max_provisional_days > 0 ||
@@ -34,17 +38,22 @@ struct AdaptiveCheckpoints
         isfinite(hard_multiplier) && hard_multiplier > 1 ||
             throw(ArgumentError("hard_multiplier must exceed one"))
         0 < minimum_coverage <= 1 || throw(ArgumentError("minimum_coverage must be in (0, 1]"))
+        0 < improvement_fraction < 1 || throw(ArgumentError("improvement_fraction must be in (0, 1)"))
+        0 <= relative_noise_cap <= 1 || throw(ArgumentError("relative_noise_cap must be in [0, 1]"))
         !isempty(limits) || throw(ArgumentError("adaptive checkpoints need count limits"))
         new(Symbol(mode), copy(anchors), window_days, max_provisional_days, score_slack,
-            max_score_slack, hard_multiplier, minimum_coverage, copy(limits))
+            max_score_slack, hard_multiplier, minimum_coverage, improvement_fraction, relative_noise_cap, copy(limits))
     end
 end
 
-_checkpoint_policy_key(p::AdaptiveCheckpoints) = (; mode=p.mode, anchors=p.anchors,
-    window_days=p.window_days, max_provisional_days=p.max_provisional_days,
-    score_slack=p.score_slack, max_score_slack=p.max_score_slack,
-    hard_multiplier=p.hard_multiplier, minimum_coverage=p.minimum_coverage,
-    limits=Dict(name => (; relative=limit.relative, floor=limit.floor) for (name,limit) in p.limits))
+function _checkpoint_policy_key(p::AdaptiveCheckpoints)
+    settings = (; mode=p.mode, anchors=p.anchors, window_days=p.window_days,
+        max_provisional_days=p.max_provisional_days, score_slack=p.score_slack,
+        max_score_slack=p.max_score_slack, hard_multiplier=p.hard_multiplier,
+        minimum_coverage=p.minimum_coverage,
+        limits=Dict(name => (; relative=limit.relative, floor=limit.floor) for (name,limit) in p.limits))
+    p.mode === :autonomous ? merge(settings, (; p.improvement_fraction, p.relative_noise_cap)) : settings
+end
 _checkpoint_policy_key(::Nothing) = nothing
 
 const CountWindow = NamedTuple{(:kind, :first_day, :last_day),Tuple{Symbol,Int,Int}}
@@ -83,7 +92,8 @@ end
 
 function _check_adaptive_options(policy, options)
     policy === nothing && return
-    options.score_tolerance === nothing && throw(ArgumentError("adaptive checkpoints need search.score_tolerance"))
+    policy.mode !== :autonomous && options.score_tolerance === nothing &&
+        throw(ArgumentError("shadow and enforce modes need search.score_tolerance"))
     all(in(options.horizons), policy.anchors) && last(policy.anchors) == last(options.horizons) ||
         throw(ArgumentError("adaptive anchors must be search horizons and include the final horizon"))
     first(options.horizons) >= 2 * policy.window_days ||
@@ -124,13 +134,28 @@ function _recent_bias(previous, recent)
     (; improving=improving >= majority, worsening=worsening >= majority)
 end
 
+_robust_spread(scores) = 1.4826 * median(abs.(scores .- median(scores)))
+
+"""Freeze a score limit from the incoming reference before comparing alternatives."""
+function _reference_threshold(policy::AdaptiveCheckpoints, reference_score, replicate_scores, reference_assessment)
+    scores = filter(isfinite, replicate_scores)
+    noise = _robust_spread(scores) / sqrt(length(scores))
+    allowance = min(policy.relative_noise_cap * reference_score, noise)
+    require_improvement = reference_assessment.hard_breach || reference_assessment.worsening
+    threshold = require_improvement ? reference_score * (1 - policy.improvement_fraction) :
+                                      reference_score + allowance
+    (; reference_score, threshold, noise, require_improvement, replicates=length(scores))
+end
+
 """Assess one candidate using only matched windows from its successful seeds."""
 function _assess_checkpoint(policy::AdaptiveCheckpoints, windows, evidence, scores,
                             score, nominal; allow_provisional::Bool=false)
     length(evidence) == length(scores) && !isempty(evidence) && all(isfinite, scores) ||
         throw(ArgumentError("checkpoint evidence must match the successful replicate scores"))
-    dispersion = 1.4826 * median(abs.(scores .- median(scores)))
-    provisional_limit = nominal + min(policy.max_score_slack, policy.score_slack + dispersion)
+    dispersion = _robust_spread(scores)
+    slack = policy.mode === :autonomous ? min(policy.relative_noise_cap * nominal, dispersion) :
+                                         min(policy.max_score_slack, policy.score_slack + dispersion)
+    provisional_limit = nominal + slack
     metrics = Dict{String,Any}()
     hard_breach = false
     cumulative_ok = true

@@ -183,8 +183,10 @@ function fit_launcher(path::AbstractString; resume_from::Union{Nothing,AbstractS
     fit = load_fit_config(path)
     if fit.execution.progress
         println(stderr, "Fit profile: ", abspath(path))
+        tolerance = fit.checkpoint_policy !== nothing && fit.checkpoint_policy.mode === :autonomous ?
+                    "learned at each horizon" : fit.options.score_tolerance
         println(stderr,"Simulation seeds per candidate: ",fit.options.repetitions,
-                "; score tolerance: ",fit.options.score_tolerance)
+                "; score tolerance: ",tolerance)
         println(stderr, "Temporal fitting: ", isempty(fit.temporal) ?
             "disabled (no [[temporal_parameters]] entries)" :
             join(string.(getfield.(fit.temporal, :name)), ", "))
@@ -217,6 +219,8 @@ function fit_launcher(path::AbstractString; resume_from::Union{Nothing,AbstractS
     # Resuming a completed fit returns its saved survivors without writing a new checkpoint.
     checkpoint = resumed !== nothing && resumed.stage == length(fit.options.horizons) ?
         resumed : load_checkpoint(stage_path)
+    reference = get(checkpoint, :adaptive_reference, nothing)
+    tolerance = reference === nothing ? fit.options.score_tolerance : reference.threshold
     best_config_seed = checkpoint.replicate_seeds[_representative_replicate(best)]
     candidate = render_candidate(fit.evaluator, best.values, best.horizon, best_config_seed)
     mkpath(fit.evaluator.config.output_dir)
@@ -234,8 +238,12 @@ function fit_launcher(path::AbstractString; resume_from::Union{Nothing,AbstractS
              "replicate_seeds" => checkpoint.replicate_seeds,
              "min_successful_replicates" => get(checkpoint, :min_successful_replicates, fit.options.repetitions),
              "tolerance_met" => checkpoint.tolerance_met,
+             "status" => checkpoint.status,
+             "calibration_accepted" => checkpoint.accepted,
              "adaptive_assessment" => get(checkpoint, :adaptive_assessment, nothing),
-             "score_tolerance" => fit.options.score_tolerance,
+             "adaptive_reference" => reference,
+             "review_horizons" => get(checkpoint, :review_horizons, Int[]),
+             "score_tolerance" => tolerance,
              "best_config_seed" => best_config_seed))
     finalists
 end

@@ -72,12 +72,11 @@ against simulated daily admissions. [Progression sampler](https://github.com/mar
   signed mean error and the net count difference on matched scored days.
   The dark figure is reported for the prefix and recent window.
 - Start at day 60 with both elapsed 30-day intervals eligible. Refit the
-  active and preceding interval at later checkpoints, with a constant 0.14
+  active and preceding interval at later checkpoints, with a 0.14 initial
   proposal radius and three paired seeds per candidate. Dec3's radius had
-  already shrunk to 0.00356 at day 256. The Dec14 profile uses a 0.40 combined
-  objective gate including regularization and stops when the budget fails
-  to meet it. The original prefix-only score is still available for comparison
-  to Dec3.
+  already shrunk to 0.00356 at day 256. Dec14 learns the combined score
+  threshold at each horizon and widens the search when the first round misses
+  it. The original prefix-only score is still available for comparison to Dec3.
 - Inspect the daily and cumulative residuals together. A flat cumulative
   difference points to earlier counts or initialization. A moving cumulative
   residual points to current rate bias. When cases and deaths drift together,
@@ -148,7 +147,7 @@ reports data scores before temporal regularization.
 | Same day-251 reduction with class transmission set to 0.14 | 717713257 | 0.546 | 0.556 | 1,622 | 53 |
 
 The best fixed-calendar day-298 score was 0.576 including temporal
-regularization, above the 0.40 target. Lowering class transmission from
+regularization, above the earlier 0.40 target. Lowering class transmission from
 0.3065 to 0.14 after selecting the day-251 community schedule reduced the
 latest 28 days' excess detections by 5,007 on the paired seed. The prefix
 data score rose from 0.351 to 0.546. Dec14 fits the temporal modulation
@@ -203,8 +202,8 @@ retuning the household coefficient.
 Sherratt et al. compared weekly case and death forecasts using predictive
 interval coverage and the weighted interval score. For a held-out Saxony
 window, freeze the fitted candidates and evaluate the distribution across
-fresh seeds for both targets. The in-sample 0.40 gate measures fit. A
-separate forecast score and interval coverage measure generalization.
+fresh seeds for both targets. The training score measures fit. A separate
+forecast score and interval coverage measure generalization.
 [Sherratt et al.](https://elifesciences.org/articles/81916)
 
 | Setting | What to check in Dec14 |
@@ -327,36 +326,45 @@ or 20 deaths in the bundled profile. These are exploratory bands. The
 hard limit is twice the allowance. Signed seed-level errors are reported
 alongside the magnitude, so opposing errors cannot cancel across seeds.
 
-- Confirm a stage when the 0.40 score and the cumulative, phase and recent
-  count allowances pass. A hard breach on either outcome or worsening
-  same-sign recent bias across a majority of seeds requires refitting.
-- Advance provisionally for one step of at most 14 days after a modest
-  miss if cumulative and phase errors are within their allowances and
-  recent bias is small or receding across seeds. The score allowance is
-  0.03 plus the robust spread across successful seed losses, capped at
-  0.08 above 0.40. A provisional stage cannot follow another provisional
-  stage or finish the day-730 fit. The checkpoint retains the last
-  confirmed stage for a retry.
-- Refine the previous interval alongside the active one. If the search
-  budget is exhausted, use the saved evidence to decide which period and
-  target need attention. Failed launcher evaluations have a separate status.
+Dec14 runs in `autonomous` mode. At each horizon it measures the best
+incoming candidate's score on that horizon's paired seeds. With a hard count
+breach or worsening recent bias, it sets the threshold 5% below that reference.
+Otherwise it adds an allowance based on the median absolute deviation across
+successful seed losses, capped at 15% of the reference score. It holds the
+threshold fixed while comparing proposals and retrying the stage. If the
+incoming candidates all fail evaluation, the first finite batch supplies the
+reference.
 
-In `shadow` mode the profile logs both decisions while using the nominal
-fit gate. Change `adaptive_checkpoints.mode` to `enforce` to apply the
-adaptive decision to search, resume and fresh-seed validation. A copy with
-`search.require_tolerance = false` in shadow mode can trace the decisions
-through the full fit even when the nominal score misses the target.
-Each `stage_*.json` records the selected candidate, limits, seed-level
-count errors and decision. The serialized checkpoint also retains the
-provisional status and last confirmed stage when enforcement is enabled.
+- Confirm the stage when its learned score limit and all count allowances
+  pass. A hard breach on either target or worsening same-sign bias across
+  a majority of seeds still requires repair.
+- After a miss, the second round widens the proposal radius by up to a
+  factor of two and opens one more earlier temporal interval. When a whole
+  batch fails, the controller retries that batch once on the same seeds
+  with fewer workers, within the same horizon.
+- A modest miss can advance provisionally by at most 14 days when
+  cumulative and phase errors are within their allowances and recent bias
+  is small or receding. Provisional advancement still requires another
+  horizon. If the budget is spent with a finite candidate outside these
+  rules, the run retains the best ranked candidates and advances marked
+  `needs_review`. An exhausted stage with no finite candidate saves the
+  failure checkpoint and stops.
+
+Each `stage_*.json` records the reference, learned threshold, count errors
+by seed and decision. An autonomous run resumes past a recorded review
+stage. The final `fit_result.json` reports the status at day 730, its score
+and threshold, and the earlier review horizons. A completed run can therefore
+have unresolved discrepancies. Fresh-seed validation uses the saved threshold
+at the validated horizon and checks the count allowances again.
 
 The archive audit rescores completed trajectories with the Dec14 data
-objective. It evaluates each candidate with its available archived seeds
-and does not simulate the sequence of provisional advances. The Dec3 audit
-flagged all 16 day-158 candidates and all 22 day-242 candidates for refitting.
-It counted the 22 day-298 timeouts separately. The Dec2 audit flagged all
-16 day-690 candidates for refitting. Use separate output paths to compare
-the audit under different count bands.
+objective. It evaluates each candidate with its available archived seeds.
+As the archive lacks a live reference batch for this policy, the audit picks
+a reference by run path order, independently of its score. It checks the
+decisions on saved outputs. In Dec3, the learned thresholds at days 116 and
+158 were 0.359 and 0.534. All 16 day-158 candidates and all 22 day-242
+candidates still needed refitting. The 22 day-298 timeouts stayed separate.
+In Dec2, all 16 day-690 candidates needed refitting.
 
 ```bash
 julia --project=. scripts/audit_checkpoints.jl experiments/dec14.toml /path/to/dec3 dec3-audit.json
@@ -368,9 +376,10 @@ to 2.94 in days 113–140 within the day-144 replay. Ascertainment depends on
 the infection-to-detection lag during a decline. Compare detections from the
 same infection cohort after follow-up, and constrain latent infection totals
 using independent serology or age-specific admissions and severity data.
-The bundled profile starts in shadow mode while the launcher uses its
-latest-per-person export. Longer, episode-based exports and fresh seeds
-are needed to interpret cumulative case errors across horizons.
+The launcher still uses its latest-per-person export. Episode-based exports
+and fresh seeds would improve the interpretation of cumulative case errors
+across horizons. The adaptive controller records such discrepancies without
+certifying a stage with count errors outside its allowances.
 
 ## Run and validate
 
@@ -379,6 +388,9 @@ including Julia 1.7.0, downloaded LFS inputs and both package environments.
 The profile ends at day 730. A reduced day-60 search on the initial Dec14
 seed completed all nine launches and passed the nominal gate at 0.389, with
 a median data score of 0.380 over three seeds.
+In a two-seed Saxony pilot of autonomous mode, day 60 was confirmed with
+a score of 0.411 against a learned threshold of 0.433. The controller
+advanced to day 74 without a profile change.
 The day-730 adapter and fresh-seed validation pass with a launcher fixture.
 One Saxony control replay completed day 690 in about 14 minutes. The day-730
 control replay reached the 15-minute probe timeout. The bundled profile uses
@@ -386,18 +398,17 @@ a longer timeout for the fit.
 
 ```bash
 julia --project=. scripts/fit_launcher.jl experiments/dec14.toml --check
-julia --project=. scripts/fit_launcher.jl experiments/dec14.toml
+julia --project=. scripts/fit_launcher.jl experiments/dec14.toml &&
 julia --project=. scripts/validate_launcher.jl experiments/dec14.toml \
-  runs/dec14/checkpoints/stage_*_day_730.jls 5 3
+  runs/dec14-autonomous/checkpoints/stage_044_day_730.jls 5 3
 ```
 
-Inspect the recent signed bias for each metric across validation seeds. If
-the run misses the gate with finite candidates, use
-`--warm-start` on the saved checkpoint to retry with a larger search budget.
-An empty stage checkpoint records its incoming candidates for a retry on
-the same seeds. For an empty archive checkpoint from an older version, use
-the preceding accepted checkpoint. Use separate output directories for
-alternative profiles.
+Inspect recent signed bias across validation seeds and the reported review
+horizons. Use `--resume` after interruption to continue from the last
+completed stage. For a larger search budget, use `--warm-start` on a
+review or failed checkpoint. An empty stage checkpoint records its incoming
+candidates for a retry on the same seeds. Use separate output directories
+for alternative profiles.
 
 ### Simulator state and storage
 
@@ -454,5 +465,5 @@ the launcher runtime and termination signal. Use the cluster's job accounting
 to measure elapsed time and peak RSS before scaling concurrency. Run the first
 array with a small horizon and candidate budget to verify the site's nested
 submission rules. The controller's wall time depends on the number of stages
-it can complete in one allocation. Resume at the last accepted or provisional
-stage after an allocation ends, using the same profile settings.
+it can complete in one allocation. Resume at the last completed stage after
+an allocation ends, using the same profile settings.

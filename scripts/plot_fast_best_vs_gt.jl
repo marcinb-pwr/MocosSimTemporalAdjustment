@@ -149,12 +149,18 @@ function stage_checkpoint(run_dir, horizon)
     isempty(files) ? nothing : only(files)
 end
 
-checkpoint_exists(run_dir, horizon) = stage_checkpoint(run_dir, horizon) !== nothing
-
-function stage_label(run_dir, horizon, count)
-    suffix = checkpoint_exists(run_dir, horizon) ? "complete" : "in progress"
-    "Day $horizon (n=$count, $suffix)"
+function stage_display(run_dir, horizon, default_tolerance)
+    checkpoint = stage_checkpoint(run_dir, horizon)
+    checkpoint === nothing && return (status="in progress", tolerance=default_tolerance)
+    saved = MTA.load_checkpoint(checkpoint)
+    reference = get(saved, :adaptive_reference, nothing)
+    tolerance = reference === nothing ? default_tolerance : reference.threshold
+    status = get(saved, :checkpoint_policy, nothing) === nothing ? "complete" :
+             replace(string(get(saved, :status, :complete)), '_' => ' ')
+    (; status, tolerance)
 end
+
+stage_label(display, horizon, count) = "Day $horizon (n=$count, $(display.status))"
 
 function objective_bounds(results)
     scores = [result.objective for result in results]
@@ -334,9 +340,9 @@ function write_score_evolution_csv(path, candidates_by_horizon)
     end
 end
 
-function draw_score_evolution(path, candidates_by_horizon, run_dir, tolerance, title)
+function draw_score_evolution(path, candidates_by_horizon, displays, title)
     horizons = sort!(collect(keys(candidates_by_horizon)))
-    width, height = 1500, 800
+    width, height = max(1500, 230 * length(horizons)), 800
     left, right, top, bottom = 88.0, 36.0, 125.0, 112.0
     gap = 34.0
     panel_width = (width-left-right-gap*(length(horizons)-1))/length(horizons)
@@ -355,7 +361,9 @@ function draw_score_evolution(path, candidates_by_horizon, run_dir, tolerance, t
         x0 = left + (index-1)*(panel_width+gap)
         x1 = x0 + panel_width
         count = length(results)
-        println(io, """<text x="$(x0+panel_width/2)" y="$(top-24)" text-anchor="middle" class="axis" font-weight="700">$(stage_label(run_dir, horizon, count))</text>""")
+        display = displays[horizon]
+        tolerance = display.tolerance
+        println(io, """<text x="$(x0+panel_width/2)" y="$(top-24)" text-anchor="middle" class="axis" font-weight="700">$(stage_label(display, horizon, count))</text>""")
         first_tick = ceil(y_min*10)/10
         for value in first_tick:0.1:y_max
             yy = y(value)
@@ -364,7 +372,7 @@ function draw_score_evolution(path, candidates_by_horizon, run_dir, tolerance, t
                 println(io, """<text x="$(x0-10)" y="$(yy+5)" text-anchor="end" class="axis">$(@sprintf("%.1f", value))</text>""")
             end
         end
-        if y_min <= tolerance <= y_max
+        if tolerance !== nothing && y_min <= tolerance <= y_max
             yy = y(tolerance)
             println(io, """<line x1="$x0" y1="$yy" x2="$x1" y2="$yy" stroke="#d1495b" stroke-width="1.8" stroke-dasharray="8,5"/>""")
         end
@@ -373,7 +381,7 @@ function draw_score_evolution(path, candidates_by_horizon, run_dir, tolerance, t
         best_points = Tuple{Float64,Float64}[]
         for (order, result) in enumerate(results)
             xx = x0 + (order-1)/max(count-1, 1)*panel_width
-            color = result.objective <= tolerance ? "#238b6b" : colors[horizon]
+            color = tolerance !== nothing && result.objective <= tolerance ? "#238b6b" : colors[horizon]
             println(io, """<circle cx="$xx" cy="$(y(result.data_score))" r="3.2" fill="$color" fill-opacity="0.58"/>""")
             println(io, """<circle cx="$xx" cy="$(y(result.objective))" r="1.7" fill="#242f4b" fill-opacity="0.55"/>""")
             best = min(best, result.objective)
@@ -393,7 +401,9 @@ function draw_score_evolution(path, candidates_by_horizon, run_dir, tolerance, t
     println(io, """<circle cx="112" cy="$(height-28)" r="4" fill="#397bb6" fill-opacity="0.6"/><text x="123" y="$(height-23)" class="legend">data score</text>""")
     println(io, """<circle cx="240" cy="$(height-28)" r="2.5" fill="#242f4b"/><text x="250" y="$(height-23)" class="legend">objective (includes penalty)</text>""")
     println(io, """<line x1="490" y1="$(height-28)" x2="528" y2="$(height-28)" stroke="#142f67" stroke-width="3"/><text x="538" y="$(height-23)" class="legend">best-so-far</text>""")
-    println(io, """<line x1="680" y1="$(height-28)" x2="718" y2="$(height-28)" stroke="#d1495b" stroke-width="2" stroke-dasharray="8,5"/><text x="728" y="$(height-23)" class="legend">tolerance $(@sprintf("%.2f", tolerance))</text>""")
+    if any(d -> d.tolerance !== nothing, values(displays))
+        println(io, """<line x1="680" y1="$(height-28)" x2="718" y2="$(height-28)" stroke="#d1495b" stroke-width="2" stroke-dasharray="8,5"/><text x="728" y="$(height-23)" class="legend">score threshold</text>""")
+    end
     println(io, "</svg>")
     write(path, String(take!(io)))
 end
@@ -405,9 +415,9 @@ function linear_quantile(sorted_values, probability)
     sorted_values[low] + (sorted_values[high]-sorted_values[low])*(position-low)
 end
 
-function draw_fitness(path, candidates_by_horizon, run_dir, tolerance, title)
+function draw_fitness(path, candidates_by_horizon, displays, title)
     horizons = sort!(collect(keys(candidates_by_horizon)))
-    width, height = 1120, 720
+    width, height = max(1120, 95 * length(horizons) + 155), 720
     left, right, top, bottom = 100.0, 55.0, 112.0, 110.0
     plot_width, plot_height = width-left-right, height-top-bottom
     all_results = reduce(vcat, values(candidates_by_horizon))
@@ -422,11 +432,6 @@ function draw_fitness(path, candidates_by_horizon, run_dir, tolerance, title)
         println(io, """<line x1="$left" y1="$yy" x2="$(width-right)" y2="$yy" stroke="#e7ebf0"/>""")
         println(io, """<text x="$(left-13)" y="$(yy+5)" text-anchor="end" class="axis">$(@sprintf("%.1f", value))</text>""")
     end
-    if y_min <= tolerance <= y_max
-        yy = y(tolerance)
-        println(io, """<line x1="$left" y1="$yy" x2="$(width-right)" y2="$yy" stroke="#d1495b" stroke-width="2" stroke-dasharray="8,5"/>""")
-        println(io, """<text x="$(width-right-5)" y="$(yy-9)" text-anchor="end" class="small" fill="#b42335">tolerance $(@sprintf("%.2f", tolerance))</text>""")
-    end
     colors = horizon_colors(horizons)
     slot = plot_width/length(horizons)
     box_width = min(70.0, slot*0.35)
@@ -439,6 +444,12 @@ function draw_fitness(path, candidates_by_horizon, run_dir, tolerance, title)
         q3 = linear_quantile(scores, .75)
         x = left + (index-.5)*slot
         color = colors[horizon]
+        display = displays[horizon]
+        tolerance = display.tolerance
+        if tolerance !== nothing && y_min <= tolerance <= y_max
+            yy = y(tolerance)
+            println(io, """<line x1="$(x-slot/2)" y1="$yy" x2="$(x+slot/2)" y2="$yy" stroke="#d1495b" stroke-width="2" stroke-dasharray="8,5"/>""")
+        end
         println(io, """<line x1="$x" y1="$(y(maximum_score))" x2="$x" y2="$(y(minimum_score))" stroke="$color" stroke-width="2.5"/>""")
         for endpoint in (maximum_score, minimum_score)
             println(io, """<line x1="$(x-box_width/3)" y1="$(y(endpoint))" x2="$(x+box_width/3)" y2="$(y(endpoint))" stroke="$color" stroke-width="2.5"/>""")
@@ -447,13 +458,15 @@ function draw_fitness(path, candidates_by_horizon, run_dir, tolerance, title)
         println(io, """<line x1="$(x-box_width/2)" y1="$(y(median_score))" x2="$(x+box_width/2)" y2="$(y(median_score))" stroke="$color" stroke-width="3"/>""")
         println(io, """<path d="M$x $(y(minimum_score)-7) L$(x+7) $(y(minimum_score)) L$x $(y(minimum_score)+7) L$(x-7) $(y(minimum_score)) Z" fill="#142f67"/>""")
         println(io, """<text x="$x" y="$(top+plot_height+29)" text-anchor="middle" class="axis" font-weight="700">Day $horizon</text>""")
-        println(io, """<text x="$x" y="$(top+plot_height+51)" text-anchor="middle" class="small">n=$(length(scores))$(checkpoint_exists(run_dir,horizon) ? "" : " (in progress)")</text>""")
+        println(io, """<text x="$x" y="$(top+plot_height+51)" text-anchor="middle" class="small">$(display.status)</text>""")
         println(io, """<text x="$x" y="$(y(minimum_score)-14)" text-anchor="middle" class="small" font-weight="700">$(@sprintf("%.3f", minimum_score))</text>""")
     end
     println(io, """<line x1="$left" y1="$(top+plot_height)" x2="$(width-right)" y2="$(top+plot_height)" stroke="#26364a"/>""")
     println(io, """<text x="24" y="$(top+plot_height/2)" text-anchor="middle" class="axis" transform="rotate(-90 24 $(top+plot_height/2))">Objective score (lower is better)</text>""")
     println(io, """<path d="M130 $(height-35) L137 $(height-28) L130 $(height-21) L123 $(height-28) Z" fill="#142f67"/><text x="147" y="$(height-23)" class="legend">best candidate</text>""")
-    println(io, """<text x="330" y="$(height-23)" class="legend">Stages without a checkpoint show partial results.</text>""")
+    if any(d -> d.tolerance !== nothing, values(displays))
+        println(io, """<line x1="330" y1="$(height-28)" x2="368" y2="$(height-28)" stroke="#d1495b" stroke-width="2" stroke-dasharray="8,5"/><text x="378" y="$(height-23)" class="legend">score threshold</text>""")
+    end
     println(io, "</svg>")
     write(path, String(take!(io)))
 end
@@ -491,9 +504,10 @@ function main(args)
     write_comparison_csv(csv_path, gt, selected, simulations, max_horizon)
     draw_comparison(svg_path, gt, selected, simulations, max_horizon, title, smoothing_days)
     write_score_evolution_csv(evolution_csv, candidates_by_horizon)
-    tolerance = Float64(get(get(profile, "search", Dict{String,Any}()), "score_tolerance", Inf))
-    draw_score_evolution(evolution_svg, candidates_by_horizon, run_dir, tolerance, title)
-    draw_fitness(fitness_svg, candidates_by_horizon, run_dir, tolerance, title)
+    tolerance = get(get(profile, "search", Dict{String,Any}()), "score_tolerance", nothing)
+    displays = Dict(h => stage_display(run_dir, h, tolerance) for h in horizons)
+    draw_score_evolution(evolution_svg, candidates_by_horizon, displays, title)
+    draw_fitness(fitness_svg, candidates_by_horizon, displays, title)
 
     renderer = Sys.which("rsvg-convert")
     if renderer === nothing

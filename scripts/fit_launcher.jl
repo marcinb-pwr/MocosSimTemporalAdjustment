@@ -13,7 +13,9 @@ if length(ARGS) == 2
     fit.optimizer === :bayesian &&
         println("Bayesian adaptive batch size: ", something(fit.bayesian_batch_size, 8))
     println("Parameters: ", join(string.(getfield.(fit.parameters, :name)), ", "))
-    println("Score tolerance: ", fit.options.score_tolerance)
+    tolerance = fit.checkpoint_policy !== nothing && fit.checkpoint_policy.mode === :autonomous ?
+                "learned at each horizon" : fit.options.score_tolerance
+    println("Score tolerance: ", tolerance)
     println("Simulation seeds per candidate: ", fit.options.repetitions)
     println("Candidate workers: ", fit.execution.max_workers)
     println("Evaluate base candidate: ", !isempty(fit.initial))

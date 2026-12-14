@@ -166,6 +166,17 @@ _evaluation_failure_hint(evaluator, horizon) = ""
 _cancel_evaluations(evaluator) = nothing
 _checkpoint_scoring(evaluator) = nothing
 
+function _run_stage_batch(evaluator, proposals, horizon, seeds, execution, submission_errors; kwargs...)
+    try
+        _evaluate_candidates(evaluator, proposals, horizon, seeds, execution; kwargs...)
+    catch err
+        submission_errors !== nothing && execution.backend === :slurm &&
+            err isa Union{ProcessFailedException,Base.IOError} || rethrow()
+        push!(submission_errors, sprint(showerror, err))
+        [Candidate(copy(values), Inf, horizon, fill(Inf, length(seeds))) for values in proposals]
+    end
+end
+
 """
     temporal_search(evaluator, parameters; options=SearchOptions(), initial=[],
                     resume_from=nothing, warm_start_from=nothing,
@@ -198,9 +209,10 @@ search options (except the checkpoint directory) and parameter definitions must 
 `execution.max_workers` bounds concurrent candidate evaluations and may change
 on resume. Proposal RNG generation and result ordering do not depend on scheduling.
 
-A launcher with an adaptive checkpoint policy in enforce mode also checks
-per-target count error. A provisional stage may advance one short step. Only a
-confirmed stage can finish the fit. The checkpoint retains the recovery point.
+A launcher with an adaptive checkpoint policy also checks per-target count error.
+Autonomous mode learns a threshold at each horizon, retries failures with the
+same seeds and can advance an evaluated stage marked for review. The checkpoint
+distinguishes confirmed, provisional and review stages.
 """
 function temporal_search(evaluator, parameters::Vector{Parameter};
                          options::SearchOptions=SearchOptions(),
@@ -228,7 +240,8 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
     policy = _checkpoint_policy(evaluator)
     _check_adaptive_options(policy, options)
     policy_key = _checkpoint_policy_key(policy)
-    enforce = policy !== nothing && policy.mode === :enforce
+    autonomous = policy !== nothing && policy.mode === :autonomous
+    enforce = policy !== nothing && policy.mode in (:enforce, :autonomous)
     _validate_search_optimizer(optimizer, bayesian_batch_size)
     selected_optimizer = something(optimizer, :heuristic)
     adaptive_batch_size = something(bayesian_batch_size, 8)
@@ -249,6 +262,7 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
     retry_seeds = nothing
     previous_provisional = false
     last_confirmed = nothing
+    review_horizons = Int[]
     scoring = _checkpoint_scoring(evaluator)
     checkpoint_path = resume_from === nothing ? warm_start_from : resume_from
     if checkpoint_path !== nothing
@@ -308,11 +322,13 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
             if k != :checkpoint_dir && !(warm_start_from !== nothing && k in warm_start_options)) ||
             throw(ArgumentError("resume search options differ"))
         saved_provisional = get(saved, :provisional, false)
-        saved.accepted || saved_provisional || warm_start_from !== nothing ||
+        saved_review = autonomous && same_policy && get(saved, :needs_review, false)
+        saved.accepted || saved_provisional || saved_review || warm_start_from !== nothing ||
             throw(ArgumentError("cannot resume past an unaccepted stage"))
         advance_saved = (saved.accepted && !(enforce && !same_policy)) ||
-                        (saved_provisional && warm_start_from === nothing)
-        previous_provisional = advance_saved ? saved_provisional : get(saved, :previous_provisional, false)
+                        ((saved_provisional || saved_review) && warm_start_from === nothing)
+        previous_provisional = advance_saved ? (saved_provisional || saved_review) :
+                                               get(saved, :previous_provisional, false)
         same_policy && (last_confirmed = get(saved, :last_confirmed, nothing))
         rng = deepcopy(saved.rng)
         parents = [copy(c.values) for c in saved.survivors]
@@ -344,6 +360,10 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
             advance_saved ? saved.next_radius : saved.radius
         end
         first_stage = saved.stage + (advance_saved ? 1 : 0)
+        if autonomous && same_policy
+            review_horizons = copy(get(saved, :review_horizons, Int[]))
+            advance_saved || filter!(day -> day < saved.horizon, review_horizons)
+        end
         warm_start_from !== nothing && !advance_saved && execution.progress &&
             println(stderr,"Warm start: retrying unaccepted horizon ",saved.horizon)
         survivors = saved.survivors
@@ -356,7 +376,6 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
     for (stage, horizon) in enumerate(options.horizons)
         stage < first_stage && continue
         _reset_checkpoint_counts!(evaluator)
-        active_parameters = _active_parameters(parameters, temporal, horizon; refit_previous_intervals)
         parents = [_constrain_temporal!(copy(parent), temporal, horizon, temporal_controls;
                                        refit_previous_intervals) for parent in parents]
         stage_parents = parents
@@ -367,34 +386,77 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
         round_evaluations = Vector{Candidate}[]
         survivors = Candidate[]
         archive = Candidate[]
+        stage_reference = nothing
+        nominal = options.score_tolerance
+        stage_execution = execution
+        failed_batches = Vector{Candidate}[]
+        submission_errors = autonomous ? String[] : nothing
         assessments = IdDict{Candidate,NamedTuple}()
         allow_provisional = policy !== nothing && !previous_provisional && stage < length(options.horizons) &&
                             options.horizons[stage+1] - horizon <= policy.max_provisional_days
         assessment(candidate) = get!(assessments, candidate) do
-            _candidate_checkpoint(evaluator, candidate, seeds, options.score_tolerance; allow_provisional)
+            _candidate_checkpoint(evaluator, candidate, seeds, nominal; allow_provisional)
         end
         rank = enforce ? (c -> _checkpoint_rank(assessment(c))) : (c -> c.score)
         confirmed(c) = enforce ? isfinite(c.score) && assessment(c).decision === :confirmed :
                                  options.score_tolerance !== nothing && c.score <= options.score_tolerance
-        encode = selected_optimizer === :bayesian ? _bayesian_encoder(parameters, active_parameters, temporal, horizon) : nothing
+        incoming(c) = c.values in stage_parents
+        batch_confirmed(c) = confirmed(c) && (!autonomous || !incoming(c))
         regularizer = (values, day) -> _temporal_penalty(values, temporal, day, temporal_controls).total
+        function evaluate_batch(proposals, round)
+            run_batch() = _run_stage_batch(evaluator, proposals, horizon, seeds, stage_execution, submission_errors;
+                round, max_rounds=options.max_rounds_per_horizon,
+                min_successful_replicates=minimum_successes, regularizer)
+            candidates = run_batch()
+            if autonomous && !isempty(candidates) && all(c -> !isfinite(c.score), candidates) && isempty(failed_batches)
+                push!(failed_batches, candidates)
+                stage_execution = ExecutionOptions(; backend=execution.backend, slurm=execution.slurm,
+                    max_workers=max(1, execution.max_workers ÷ 2), progress=execution.progress,
+                    progress_interval_seconds=execution.progress_interval_seconds)
+                execution.progress && println(stderr, "day=$horizon retrying failed batch on the same seeds ",
+                                               "with $(stage_execution.max_workers) workers")
+                candidates = run_batch()
+            end
+            if autonomous && stage_reference === nothing
+                finite = filter(c -> isfinite(c.score), candidates)
+                if !isempty(finite)
+                    inherited = filter(incoming, finite)
+                    reference = argmin(c -> c.score, isempty(inherited) ? finite : inherited)
+                    evidence = _candidate_checkpoint(evaluator, reference, seeds, reference.score; allow_provisional=false)
+                    stage_reference = merge(_reference_threshold(policy, reference.score, reference.replicate_scores, evidence),
+                        (; source=isempty(inherited) ? :first_finite_batch : :incoming,
+                           values=reference.values))
+                    nominal = stage_reference.threshold
+                    execution.progress && println(stderr, "day=$horizon adaptive threshold=$nominal ",
+                        "reference=$(reference.score) source=$(stage_reference.source)")
+                end
+            end
+            candidates
+        end
+        active_parameters = _active_parameters(parameters, temporal, horizon; refit_previous_intervals)
         for round in 1:options.max_rounds_per_horizon
             rounds = round
+            repair = autonomous && round > 1
+            lookback = refit_previous_intervals + (repair && !isempty(temporal) ? 1 : 0)
+            proposal_radius = repair ? max(radius, min(1.0, 2 * radius)) : radius
+            active_parameters = _active_parameters(parameters, temporal, horizon; refit_previous_intervals=lookback)
+            encode = selected_optimizer === :bayesian ? _bayesian_encoder(parameters, active_parameters, temporal, horizon) : nothing
+            if repair && execution.progress
+                println(stderr, "day=$horizon repair round=$round radius=$proposal_radius previous_intervals=$lookback")
+            end
             random_count = stage == 1 && round == 1 ? options.random_starts : max(1, options.random_starts ÷ 4)
             refine = stage > 1 || round > 1
             propose_random = () -> _random_proposal(rng, active_parameters, temporal, parents;
-                horizon, controls=temporal_controls, refit_previous_intervals)
-            propose_local = parent -> _mutate_proposal(rng, parent, active_parameters, radius, temporal;
-                horizon, controls=temporal_controls, refit_previous_intervals)
-            evaluate = proposals -> _evaluate_candidates(evaluator, proposals, horizon, seeds, execution;
-                round, max_rounds=options.max_rounds_per_horizon,
-                min_successful_replicates=minimum_successes, regularizer)
+                horizon, controls=temporal_controls, refit_previous_intervals=lookback)
+            propose_local = parent -> _mutate_proposal(rng, parent, active_parameters, proposal_radius, temporal;
+                horizon, controls=temporal_controls, refit_previous_intervals=lookback)
+            evaluate = proposals -> evaluate_batch(proposals, round)
             candidates = if selected_optimizer === :bayesian
                 budget = length(parents) + random_count
                 refine && (budget += length(parents) * options.trials_per_survivor)
                 _run_bayesian_round!(archive, evaluate, encode, propose_random, propose_local, rng, parents;
                     budget, random_count, batch_size=adaptive_batch_size, survivor_count=options.survivors,
-                    tolerance=options.score_tolerance, stop_when=confirmed)
+                    tolerance=options.score_tolerance, stop_when=batch_confirmed)
             else
                 proposals = copy(parents)
                 append!(proposals, (propose_random() for _ in 1:random_count))
@@ -404,7 +466,11 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
                     end
                 end
                 execution.progress && _report_temporal_proposals(stderr, temporal, proposals,
-                    horizon, round, length(parents), random_count; refit_previous_intervals)
+                    horizon, round, length(parents), random_count; refit_previous_intervals=lookback)
+                if autonomous
+                    evaluated = Set(c.values for c in archive if isfinite(c.score))
+                    proposals = unique(filter(v -> v ∉ evaluated, proposals))
+                end
                 evaluate(proposals)
             end
             push!(round_evaluations, candidates)
@@ -420,14 +486,17 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
             confirmed(first(survivors)) && break
         end
         met = !isempty(survivors) &&
-            (options.score_tolerance === nothing || first(survivors).score <= options.score_tolerance)
+            (nominal === nothing || first(survivors).score <= nominal)
         best_assessment = policy === nothing || isempty(survivors) ? nothing : assessment(first(survivors))
         accepted = enforce ? best_assessment !== nothing && best_assessment.decision === :confirmed :
                              !isempty(survivors) && (met || !options.require_tolerance)
         provisional = enforce && best_assessment !== nothing && best_assessment.decision === :provisional
-        advance = accepted || provisional
+        needs_review = autonomous && !isempty(survivors) && !accepted && !provisional
+        advance = accepted || provisional || needs_review
         stage_status = if isempty(survivors)
             :all_evaluations_failed
+        elseif needs_review
+            :needs_review
         elseif enforce
             best_assessment.decision
         elseif options.score_tolerance === nothing
@@ -449,6 +518,11 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
             state = merge(state, (; checkpoint_policy=policy_key, adaptive_assessment=best_assessment,
                                    provisional, previous_provisional, last_confirmed))
         end
+        if autonomous
+            needs_review && push!(review_horizons, horizon)
+            state = merge(state, (; adaptive_reference=stage_reference, needs_review,
+                                   review_horizons=copy(review_horizons), failed_batches, submission_errors))
+        end
         isempty(survivors) && (state = merge(state, (; retry_parents=stage_parents)))
         isempty(temporal) || (state = merge(state, (temporal=temporal,temporal_controls=temporal_controls,
             temporal_interval_policy=TEMPORAL_INTERVAL_POLICY)))
@@ -459,6 +533,8 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
             decisions = [assessment(c).decision for c in finite_candidates]
             _write_json(joinpath(options.checkpoint_dir, checkpoint_name * ".json"),
                 (; horizon, policy=policy_key, status=stage_status, accepted, provisional, last_confirmed,
+                   adaptive_reference=stage_reference, needs_review, failed_batch_retries=length(failed_batches),
+                   submission_errors,
                    finite_candidates=length(finite_candidates),
                    decisions=Dict(String(d) => count(==(d), decisions) for d in (:confirmed, :provisional, :refit)),
                    selected=best_assessment))
@@ -470,6 +546,7 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
         if !advance
             if isempty(survivors)
                 hint = _evaluation_failure_hint(evaluator, horizon)
+                autonomous && !isempty(submission_errors) && (hint *= "\nSlurm error: " * last(submission_errors))
                 !enforce && isempty(hint) && (options.score_tolerance === nothing || !options.require_tolerance) && return survivors
                 error("All candidate evaluations failed at day $horizon; checkpoint saved. " *
                       "No candidate met the minimum successful replicate count." * hint)
@@ -483,7 +560,7 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
             error("Score tolerance $(options.score_tolerance) not reached at day $horizon " *
                   "after $rounds rounds (best=$(first(survivors).score)); checkpoint saved")
         end
-        previous_provisional = provisional
+        previous_provisional = provisional || needs_review
         radius = next_radius
     end
 

@@ -14,8 +14,9 @@ end
 """Re-evaluate the checkpoint's best candidates with fresh paired seeds.
 
 Does not mutate the checkpoint or advance the search. Reports go into a new
-validation directory. The default validation threshold is 0.65, independent of
-the exploration profile's threshold. Replicate losses remain data-only.
+validation directory. An autonomous fit uses the threshold learned at the
+saved horizon. Other profiles use their configured checkpoint threshold or
+the standard 0.65 default. Replicate losses remain data-only.
 """
 function validate_launcher(path::AbstractString, checkpoint::AbstractString;
                            repetitions::Int=5, top_n::Int=3, seed::Int=2026,
@@ -23,10 +24,21 @@ function validate_launcher(path::AbstractString, checkpoint::AbstractString;
     repetitions>0 && top_n>0 || throw(ArgumentError("repetitions and top_n must be positive"))
     fit = load_fit_config(path)
     policy = fit.checkpoint_policy
-    score_tolerance = something(score_tolerance, policy === nothing ? 0.65 : fit.options.score_tolerance)
+    saved = load_checkpoint(checkpoint)
+    reference = get(saved, :adaptive_reference, nothing)
+    if score_tolerance === nothing
+        score_tolerance = if reference !== nothing
+            reference.threshold
+        elseif policy === nothing
+            0.65
+        else
+            fit.options.score_tolerance
+        end
+    end
+    score_tolerance === nothing &&
+        throw(ArgumentError("checkpoint has no learned threshold; supply a validation tolerance"))
     isfinite(score_tolerance) && score_tolerance>=0 ||
         throw(ArgumentError("validation score_tolerance must be finite and nonnegative"))
-    saved = load_checkpoint(checkpoint)
     isequal(saved.parameters,fit.parameters) || throw(ArgumentError("validation parameters differ"))
     isequal(get(saved,:temporal,TemporalParameter[]),fit.temporal) ||
         throw(ArgumentError("validation temporal definitions differ"))
@@ -48,7 +60,7 @@ function validate_launcher(path::AbstractString, checkpoint::AbstractString;
         regularizer=(v,h)->_temporal_penalty(v,fit.temporal,h,fit.temporal_controls).total)
     assessments = [policy === nothing || !isfinite(c.score) ? nothing :
                    _candidate_checkpoint(evaluator, c, seeds, score_tolerance) for c in validated]
-    enforce = policy !== nothing && policy.mode === :enforce
+    enforce = policy !== nothing && policy.mode in (:enforce, :autonomous)
     passes = [c.score <= score_tolerance && (!enforce || assessments[i].decision === :confirmed)
               for (i,c) in enumerate(validated)]
     order = sortperm(eachindex(validated); by=i -> (!passes[i], validated[i].score))
@@ -75,7 +87,7 @@ function validate_launcher(path::AbstractString, checkpoint::AbstractString;
         "training_temporal_interval_policy"=>get(saved,:temporal_interval_policy,"horizon_time_v1"),
         "repetitions"=>repetitions,"validation_seed"=>seed,"replicate_seeds"=>seeds,
         "excluded_checkpoint_seeds"=>saved.replicate_seeds,
-        "score_tolerance"=>score_tolerance,"candidates"=>rows))
+        "adaptive_reference"=>reference,"score_tolerance"=>score_tolerance,"candidates"=>rows))
     ranked = validated[order]
     if isfinite(first(ranked).score)
         representative_seed = seeds[_representative_replicate(first(ranked))]

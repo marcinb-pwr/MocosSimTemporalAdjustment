@@ -42,22 +42,37 @@ function audit(fit, root)
                 expected_trajectories=get(config, "num_trajectories", 1), count_windows=settings)
             push!(group, (; directory=relpath(directory, root), seed, scored.score, scored.count_windows))
         end
+        ordered = sort!(collect(values(groups)); by=group -> minimum(g.directory for g in group))
+        reference = nothing
+        threshold = fit.options.score_tolerance
+        if policy.mode === :autonomous && !isempty(ordered)
+            # Archived runs do not identify a live reference batch. Choose a fixed run path
+            # before using any candidate loss to set the limit.
+            group = first(ordered)
+            scores = getproperty.(group, :score)
+            evidence = getproperty.(group, :count_windows)
+            reference_score = median(scores)
+            measured = MTA._assess_checkpoint(policy, settings, evidence, scores, reference_score, reference_score)
+            reference = merge(MTA._reference_threshold(policy, reference_score, scores, measured),
+                              (; source=:archive_path_order, sources=getproperty.(group, :directory)))
+            threshold = reference.threshold
+        end
         candidates = [begin
             scores = getproperty.(group, :score)
             evidence = getproperty.(group, :count_windows)
             assessment = MTA._assess_checkpoint(policy, settings, evidence, scores, median(scores),
-                                                fit.options.score_tolerance; allow_provisional)
+                                                threshold; allow_provisional)
             (; sources=getproperty.(group, :directory), seeds=getproperty.(group, :seed), assessment)
-        end for group in values(groups)]
+        end for group in ordered]
         decisions = Dict(String(d) => count(c -> c.assessment.decision === d, candidates)
                          for d in (:confirmed, :provisional, :refit))
         best_score = isempty(candidates) ? nothing : argmin(c -> c.assessment.score, candidates)
         best_gate = isempty(candidates) ? nothing :
                     argmin(c -> MTA._checkpoint_rank(c.assessment), candidates)
         successes = sum(length, values(groups); init=0)
-        println("day=$day runs=$successes failed=$failures ",
+        println("day=$day runs=$successes failed=$failures threshold=$threshold ",
                 "confirmed=$(decisions["confirmed"]) provisional=$(decisions["provisional"]) refit=$(decisions["refit"])")
-        push!(rows, (; day, successes, failures, decisions, best_score, best_gate))
+        push!(rows, (; day, successes, failures, threshold, reference, decisions, best_score, best_gate))
     end
     rows
 end
