@@ -95,6 +95,33 @@ end
     end
 end
 
+@testset "recent-window score detects persistent count bias" begin
+    @test_throws ArgumentError ScoringOptions(recent_weight=0.25)
+    mktempdir() do directory
+        path = joinpath(directory, "daily.jld2")
+        jldopen(path, "w") do file
+            group = JLD2.Group(file, "1")
+            group["daily_detections"] = [20., 20., 7., 7.]
+            group["daily_infections"] = [50., 50., 21., 21.]
+        end
+        target = MetricTarget("daily_detections", [20., 20., 3., 3.])
+        scoring = ScoringOptions(recent_days=2, recent_weight=0.25, bias_weight=0.5,
+                                 recent_scale_floor_fraction=0.5)
+        result = score_daily(path, [target], 4; smoothing_days=1, scoring, report_dark_figure=true)
+        recent = result.components[target.name]["recent"]
+        @test result.prefix_score ≈ sqrt(8) / 11.5
+        @test result.score ≈ 0.75 * result.prefix_score + 0.75 * 4 / 5.75
+        @test recent["days"] == [3, 4]
+        @test recent["signed_mean_error"] == 4
+        @test recent["cumulative_count_error"] == 8
+        @test result.dark_figure.recent.ratio == 3
+        @test result.dark_figure.recent.start_day == 3
+        @test score_daily(path, [target], 4; smoothing_days=1).score == result.prefix_score
+        missing_tail = MetricTarget("daily_detections", [20., 20., missing, missing])
+        @test_throws ErrorException score_daily(path, [missing_tail], 4; smoothing_days=1, scoring)
+    end
+end
+
 # This CLI fixture executes as a separate Julia process with the real adapter contract.
 function fixture_project(directory)
     project = joinpath(directory, "launcher with spaces")
@@ -250,6 +277,15 @@ end
         @test report["best_config_seed"] == paired_seeds[2]
         rendered = JSON.parsefile(joinpath(loaded.evaluator.config.output_dir, "best_config.json"))
         @test rendered["params_seed"] == paired_seeds[2]
+
+        profile["search"]["include_base_candidate"] = true
+        profile["scoring"] = Dict("recent_days" => 2, "recent_weight" => 0.25)
+        open(io -> TOML.print(io, profile), profile_path, "w")
+        updated = load_fit_config(profile_path)
+        @test only(updated.initial) == Dict(:school => 0.1)
+        @test updated.evaluator.scoring.recent_weight == 0.25
+        checkpoint = joinpath(loaded.options.checkpoint_dir, "stage_001_day_2.jls")
+        @test_throws ArgumentError fit_launcher(profile_path; resume_from=checkpoint)
 
         profile["search"]["tolerance"] = 0.1
         open(io -> TOML.print(io, profile), profile_path, "w")

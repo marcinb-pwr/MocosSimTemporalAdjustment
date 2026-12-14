@@ -18,7 +18,10 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
-worker="$1"
+worker="$(mktemp)"
+trap 'rm -f "$worker"' EXIT
+cp "$1" "$worker"
+chmod +x "$worker"
 shift
 range="${array%%\%*}"
 last="${range#*-}"
@@ -33,10 +36,12 @@ printf '90001\n'
 
         config = LauncherConfig(project_dir=project, base_config=seed_path,
             output_dir=joinpath(directory, "slurm-runs"), timeout_seconds=120.)
+        policy = MTA.AdaptiveCheckpoints(mode="enforce", anchors=[2], window_days=1,
+            limits=Dict("daily_detections" => MTA.CountLimit(relative=0.2, floor=1)))
         evaluator = LauncherEvaluator(config,
             Dict(:school => "transmission_probabilities.school"),
             [MetricTarget("daily_detections", fill(0.25, 2); scale=1.)];
-            smoothing_days=1)
+            smoothing_days=1, checkpoint_policy=policy)
         execution = ExecutionOptions(backend=:slurm, max_workers=2,
             slurm=SlurmOptions(submit_command=fake_sbatch, queue_command="/usr/bin/true",
                 cancel_command="/usr/bin/true", cpus_per_task=1, memory="2G",
@@ -46,6 +51,8 @@ printf '90001\n'
         proposals = [Dict(:school => value) for value in (0.25, 0.5)]
         candidates = MTA._evaluate_candidates(evaluator, proposals, 2, [37, 38], execution)
         @test getfield.(candidates, :score) ≈ [0.0, 0.25]
+        assessment = MTA._candidate_checkpoint(evaluator, first(candidates), [37, 38], 0.1)
+        @test assessment.decision === :confirmed && assessment.replicate_seeds == [37, 38]
         @test all(candidate.replicate_scores == fill(candidate.score, 2) for candidate in candidates)
         @test isempty(evaluator.active_slurm_jobs)
         evaluation_reports = String[]
@@ -54,6 +61,7 @@ printf '90001\n'
         end
         @test length(evaluation_reports) == 4
         @test all(JSON.parsefile(path)["status"] == "completed" for path in evaluation_reports)
+        @test all(JSON.parsefile(path)["elapsed_seconds"] > 0 for path in evaluation_reports)
 
         seed["fixture_failed_seed"] = 37
         MTA._write_json(seed_path, seed)
@@ -90,5 +98,27 @@ printf '90001\n'
         @test loaded.execution.max_workers == 2
         @test loaded.execution.slurm.memory == "2G"
         @test loaded.execution.slurm.sbatch_args == ["--account=fixture"]
+
+        fail_once = raw"""set -eu
+marker="$(dirname "$0")/submitted-once"
+if [ ! -e "$marker" ]; then
+  touch "$marker"
+  exit 1
+fi
+"""
+        write(fake_sbatch, replace(read(fake_sbatch, String), "set -eu\n" => fail_once; count=1))
+        policy = MTA.AdaptiveCheckpoints(mode="autonomous", anchors=[2], window_days=1,
+            limits=Dict("daily_detections" => MTA.CountLimit(relative=0.2, floor=1)))
+        automatic = LauncherEvaluator(config,
+            Dict(:school => "transmission_probabilities.school"),
+            [MetricTarget("daily_detections", fill(0.25, 2); scale=1.)];
+            smoothing_days=1, checkpoint_policy=policy)
+        options = SearchOptions(horizons=[2], random_starts=1, survivors=1,
+            checkpoint_dir=joinpath(directory, "autonomous"))
+        best = first(temporal_search(automatic, [Parameter(:school, 0.1, 0.5)]; options,
+                                     execution, initial=[Dict(:school => 0.25)]))
+        @test iszero(best.score)
+        saved = load_checkpoint(joinpath(options.checkpoint_dir,"stage_001_day_2.jls"))
+        @test saved.accepted && length(saved.submission_errors) == length(saved.failed_batches) == 1
     end
 end

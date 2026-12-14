@@ -42,6 +42,7 @@ end
 
 function _bayesian_encoder(parameters, active, temporal, horizon)
     past_names = Set(_temporal_name(t, i) for t in temporal for i in 1:(_temporal_index(t, horizon) - 1))
+    setdiff!(past_names, (p.name for p in active))
     past = [p for p in parameters if p.name in past_names]
     # Keep a long frozen history from dominating distances between active coordinates.
     history_weight = sqrt(length(active) / max(length(active), length(past)))
@@ -74,7 +75,8 @@ function _bayesian_proposal_batch(archive, encode, propose_random, propose_local
 end
 
 function _run_bayesian_round!(archive, evaluate, encode, propose_random, propose_local, rng, parents;
-                              budget, random_count, batch_size, survivor_count, tolerance)
+                              budget, random_count, batch_size, survivor_count, tolerance,
+                              stop_when=c -> tolerance !== nothing && c.score <= tolerance)
     candidates = Candidate[]
     if isempty(archive)
         warmup = min(random_count, max(2, min(batch_size, random_count ÷ 2)))
@@ -83,7 +85,7 @@ function _run_bayesian_round!(archive, evaluate, encode, propose_random, propose
         append!(archive, candidates)
     end
     while length(candidates) < budget
-        tolerance !== nothing && any(c -> c.score <= tolerance, archive) && break
+        any(stop_when, archive) && break
         count = min(batch_size, budget - length(candidates))
         proposals = _bayesian_proposal_batch(archive, encode, propose_random, propose_local,
                                               rng, count, survivor_count)

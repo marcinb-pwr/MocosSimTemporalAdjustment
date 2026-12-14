@@ -69,6 +69,22 @@
     end
 end
 
+@testset "Dec14 baseline school calendar" begin
+    experiments = joinpath(@__DIR__, "..", "experiments")
+    profile = TOML.parsefile(joinpath(experiments, "dec14.toml"))
+    screen = TOML.parsefile(joinpath(experiments, "dec14_sensitivity.toml"))
+    reference = JSON.parsefile(joinpath(experiments, "config_baseline.json"))
+    for experiment in (profile, screen)
+        seed = JSON.parsefile(joinpath(experiments, experiment["launcher"]["base_config"]))
+        @test seed["household_params"]["holidays_start_stop"] ==
+              reference["household_params"]["holidays_start_stop"]
+        fitted = vcat(experiment["parameters"], get(experiment, "temporal_parameters", []))
+        @test all(item -> !startswith(item["path"], "household_params.holidays_start_stop"), fitted)
+    end
+    @test screen["scoring"] == profile["scoring"]
+    @test screen["metrics"] == profile["metrics"]
+end
+
 @testset "temporal TOML, indexed rendering and batch size" begin
     mktempdir() do directory
         project, seed_path, seed = fixture_project(directory)

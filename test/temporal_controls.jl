@@ -73,3 +73,43 @@
             options=options,temporal_controls=controls)
     end
 end
+
+@testset "refitting past intervals and retrying an empty stage" begin
+    temporal = [TemporalParameter(:transmission, "unused", 0.05, 1.0, [2, 4, 6], [0.5, 0.5, 0.5, 0.5])]
+    parameters = MTA._temporal_parameters(temporal)
+    controls = TemporalControls(max_step=0.2)
+    mktempdir() do directory
+        options = SearchOptions(horizons=[2, 4, 6], survivors=6, random_starts=24,
+            trials_per_survivor=5, checkpoint_dir=directory)
+        failed_evaluator = (values, horizon, seed) -> begin
+            horizon == 6 && return Inf
+            target = horizon == 2 ? 0.65 : 0.35
+            abs(values[:transmission_1] - target)
+        end
+        result = temporal_search(failed_evaluator, parameters; options, temporal, temporal_controls=controls,
+                                 optimizer=:bayesian, refit_previous_intervals=1)
+        @test isempty(result)
+        first_stage = load_checkpoint(joinpath(directory, "stage_001_day_2.jls"))
+        second_stage = load_checkpoint(joinpath(directory, "stage_002_day_4.jls"))
+        earlier_values = Set(c.values[:transmission_1] for c in first_stage.survivors)
+        proposals = vcat(second_stage.round_evaluations...)
+        @test any(c -> !(c.values[:transmission_1] in earlier_values), proposals)
+        @test all(c -> c.values[:transmission_3] == 0.5 &&
+                       abs(c.values[:transmission_2] - c.values[:transmission_1]) <= 0.2 + eps(), proposals)
+        failed_path = joinpath(directory, "stage_003_day_6.jls")
+        failed = load_checkpoint(failed_path)
+        @test failed.status == :all_evaluations_failed
+        @test first(failed.retry_parents)[:transmission_1] == first(second_stage.survivors).values[:transmission_1]
+        observed = Set{Tuple{Int,Int}}()
+        repaired = (values, horizon, seed) -> begin
+            push!(observed, (horizon, seed))
+            abs(values[:transmission_3] - 0.6)
+        end
+        recovered = temporal_search(repaired, parameters; options, temporal, temporal_controls=controls,
+                                    warm_start_from=failed_path, refit_previous_intervals=1)
+        @test !isempty(recovered)
+        @test observed == Set((6, seed) for seed in failed.replicate_seeds)
+        @test all(c -> c.values[:transmission_1] in
+                       getindex.(failed.retry_parents, :transmission_1), recovered)
+    end
+end

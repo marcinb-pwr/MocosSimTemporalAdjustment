@@ -12,11 +12,28 @@ function _reject_unknown(section, allowed, label)
     isempty(unknown) || throw(ArgumentError("unknown $label settings: $(join(sort!(collect(unknown)), ", "))"))
 end
 
+function _load_adaptive_checkpoints(section)
+    section === nothing && return nothing
+    section isa AbstractDict || throw(ArgumentError("adaptive_checkpoints must be a table"))
+    _reject_unknown(section, fieldnames(AdaptiveCheckpoints), "adaptive_checkpoints")
+    settings = copy(section)
+    raw_limits = pop!(settings, "limits", Dict{String,Any}())
+    raw_limits isa AbstractDict || throw(ArgumentError("adaptive checkpoint limits must be tables by metric"))
+    limits = Dict{String,CountLimit}()
+    for (name, raw) in raw_limits
+        raw isa AbstractDict || throw(ArgumentError("adaptive checkpoint limit for $name must be a table"))
+        _reject_unknown(raw, fieldnames(CountLimit), "adaptive checkpoint limit for $name")
+        limits[name] = CountLimit(; (Symbol(k) => v for (k,v) in raw)...)
+    end
+    AdaptiveCheckpoints(; limits, (Symbol(k) => v for (k,v) in settings)...)
+end
+
 """Load and preflight a TOML fit profile without creating output or launching Julia."""
 function load_fit_config(path::AbstractString)
     raw = TOML.parsefile(path)
     base = dirname(abspath(path))
-    _reject_unknown(raw, ["launcher", "search", "parameters", "temporal_parameters", "temporal_constraints", "metrics", "scoring", "execution"], "top-level")
+    _reject_unknown(raw, ["launcher", "search", "parameters", "temporal_parameters", "temporal_constraints",
+                          "metrics", "scoring", "execution", "adaptive_checkpoints"], "top-level")
     launcher = copy(raw["launcher"])
     _reject_unknown(launcher, fieldnames(LauncherConfig), "launcher")
     for key in ("project_dir", "base_config", "advanced_cli", "output_dir", "input_base_dir")
@@ -32,7 +49,7 @@ function load_fit_config(path::AbstractString)
     search = copy(get(raw, "search", Dict{String,Any}()))
     _reject_unknown(search, vcat(collect(String.(fieldnames(SearchOptions))),
         ["start_day", "step_days", "end_day", "min_successful_replicates",
-         "optimizer", "bayesian_batch_size"]), "search")
+         "optimizer", "bayesian_batch_size", "include_base_candidate", "refit_previous_intervals"]), "search")
     if haskey(search, "horizons")
         any(haskey(search, k) for k in ("start_day", "step_days", "end_day")) &&
             throw(ArgumentError("use horizons OR start_day/step_days/end_day"))
@@ -48,6 +65,11 @@ function load_fit_config(path::AbstractString)
         throw(ArgumentError("search.optimizer must be a string"))
     optimizer = optimizer === nothing ? nothing : Symbol(optimizer)
     bayesian_batch_size = pop!(search, "bayesian_batch_size", nothing)
+    include_base_candidate = pop!(search, "include_base_candidate", false)
+    include_base_candidate isa Bool || throw(ArgumentError("search.include_base_candidate must be a boolean"))
+    refit_previous_intervals = pop!(search, "refit_previous_intervals", 0)
+    refit_previous_intervals isa Int && refit_previous_intervals >= 0 ||
+        throw(ArgumentError("search.refit_previous_intervals must be a nonnegative integer"))
     _validate_search_optimizer(optimizer, bayesian_batch_size)
     options = SearchOptions(; (Symbol(k) => v for (k,v) in search)...)
     if min_successful_replicates !== nothing
@@ -107,32 +129,52 @@ function load_fit_config(path::AbstractString)
         end
     end
     _validate(parameters, options)
+    checkpoint_policy = _load_adaptive_checkpoints(get(raw, "adaptive_checkpoints", nothing))
+    _check_adaptive_options(checkpoint_policy, options)
     constraints = get(raw,"temporal_constraints",Dict{String,Any}())
     _reject_unknown(constraints,fieldnames(TemporalControls),"temporal constraint")
     temporal_controls = TemporalControls(; (Symbol(k)=>v for (k,v) in constraints)...)
     isempty(temporal) && (temporal_controls.max_step !== nothing ||
         temporal_controls.smoothness_weight>0 || temporal_controls.reversal_weight>0) &&
         throw(ArgumentError("temporal constraints require [[temporal_parameters]] entries"))
+    refit_previous_intervals == 0 || !isempty(temporal) ||
+        throw(ArgumentError("search.refit_previous_intervals requires [[temporal_parameters]] entries"))
     targets = MetricTarget[]
     for item in raw["metrics"]
         _reject_unknown(item, ["name", "file", "weight", "scale"], "metric")
         push!(targets, MetricTarget(item["name"], load_observations(_config_path(base, item["file"]));
                                    weight=get(item, "weight", 1), scale=get(item, "scale", nothing)))
     end
-    scoring = get(raw, "scoring", Dict{String,Any}())
-    _reject_unknown(scoring, ["smoothing_days"], "scoring")
+    scoring = copy(get(raw, "scoring", Dict{String,Any}()))
+    _reject_unknown(scoring, (:smoothing_days, fieldnames(ScoringOptions)...), "scoring")
+    smoothing_days = pop!(scoring, "smoothing_days", 7)
+    scoring_options = ScoringOptions(; (Symbol(k) => v for (k,v) in scoring)...)
     evaluator = LauncherEvaluator(config, paths, targets;
-        smoothing_days=get(scoring, "smoothing_days", 7), integer_parameters=integers)
-    # Detect an unusable first horizon without paying for a simulation.
-    for target in targets
+        smoothing_days, scoring=scoring_options, integer_parameters=integers, checkpoint_policy)
+    checkpoint_policy === nothing || _check_adaptive_observations(checkpoint_policy, options.horizons, targets)
+    initial = Dict{Symbol,Float64}[]
+    if include_base_candidate
+        base = Dict(p.name => Float64(_get_path(evaluator.base, paths[p.name])) for p in parameters)
+        for p in parameters
+            p.lower <= base[p.name] <= p.upper ||
+                throw(ArgumentError("base value for $(p.name) is outside the configured bounds"))
+        end
+        push!(initial, base)
+    end
+    # Detect unusable observation windows before launching any candidates.
+    recent_days = scoring_options.recent_days
+    horizons_to_check = recent_days == 0 ? options.horizons[1:1] : options.horizons
+    for target in targets, horizon in horizons_to_check
+        start = recent_days == 0 ? 1 : max(1, horizon - recent_days + 1)
         any(!ismissing(_smooth_at(target.observed, day, evaluator.smoothing_days))
-            for day in 1:min(first(options.horizons), length(target.observed))) ||
-            throw(ArgumentError("$(target.name) has no usable observations at the first horizon"))
+            for day in start:min(horizon, length(target.observed))) ||
+            throw(ArgumentError("$(target.name) has no usable observations for the scoring window at day $horizon"))
     end
     (evaluator=evaluator, parameters=parameters, options=options, execution=execution,
      min_successful_replicates=min_successful_replicates,
      optimizer=optimizer, bayesian_batch_size=bayesian_batch_size,
-     temporal=temporal,temporal_controls=temporal_controls)
+     temporal=temporal, temporal_controls=temporal_controls, initial=initial,
+     refit_previous_intervals=refit_previous_intervals, checkpoint_policy=checkpoint_policy)
 end
 
 """Fit a launcher TOML profile and export the best full-horizon JSON configuration."""
@@ -141,23 +183,31 @@ function fit_launcher(path::AbstractString; resume_from::Union{Nothing,AbstractS
     fit = load_fit_config(path)
     if fit.execution.progress
         println(stderr, "Fit profile: ", abspath(path))
+        tolerance = fit.checkpoint_policy !== nothing && fit.checkpoint_policy.mode === :autonomous ?
+                    "learned at each horizon" : fit.options.score_tolerance
         println(stderr,"Simulation seeds per candidate: ",fit.options.repetitions,
-                "; score tolerance: ",fit.options.score_tolerance)
+                "; score tolerance: ",tolerance)
         println(stderr, "Temporal fitting: ", isempty(fit.temporal) ?
             "disabled (no [[temporal_parameters]] entries)" :
             join(string.(getfield.(fit.temporal, :name)), ", "))
         isempty(fit.temporal) || println(stderr,"Temporal constraints: ",fit.temporal_controls)
         isempty(fit.temporal) || println(stderr,"Temporal interval policy: ",TEMPORAL_INTERVAL_POLICY)
+        println(stderr, "Earlier intervals refitted per modulation: ", fit.refit_previous_intervals)
+        println(stderr, "Recent scoring days: ", fit.evaluator.scoring.recent_days)
+        fit.checkpoint_policy === nothing || println(stderr, "Adaptive checkpoints: ",
+            fit.checkpoint_policy.mode, ", anchors=", fit.checkpoint_policy.anchors)
     end
     minimum_successes = fit.min_successful_replicates
     if resume_from === nothing
         minimum_successes = something(minimum_successes, fit.options.repetitions)
     end
+    initial = resume_from === nothing && warm_start_from === nothing ? fit.initial : Dict{Symbol,Float64}[]
     finalists = temporal_search(fit.evaluator, fit.parameters; options=fit.options,
-                               resume_from=resume_from, warm_start_from=warm_start_from,
+                               initial, resume_from=resume_from, warm_start_from=warm_start_from,
                                temporal=fit.temporal,temporal_controls=fit.temporal_controls,
                                execution=fit.execution, min_successful_replicates=minimum_successes,
-                               optimizer=fit.optimizer, bayesian_batch_size=fit.bayesian_batch_size)
+                               optimizer=fit.optimizer, bayesian_batch_size=fit.bayesian_batch_size,
+                               refit_previous_intervals=fit.refit_previous_intervals)
     isempty(finalists) && error("No candidate met the minimum successful replicate count. " *
                                "See checkpoints in $(fit.options.checkpoint_dir).")
     best = first(finalists)
@@ -169,7 +219,9 @@ function fit_launcher(path::AbstractString; resume_from::Union{Nothing,AbstractS
     # Resuming a completed fit returns its saved survivors without writing a new checkpoint.
     checkpoint = resumed !== nothing && resumed.stage == length(fit.options.horizons) ?
         resumed : load_checkpoint(stage_path)
-    best_config_seed = checkpoint.replicate_seeds[findfirst(isfinite, best.replicate_scores)]
+    reference = get(checkpoint, :adaptive_reference, nothing)
+    tolerance = reference === nothing ? fit.options.score_tolerance : reference.threshold
+    best_config_seed = checkpoint.replicate_seeds[_representative_replicate(best)]
     candidate = render_candidate(fit.evaluator, best.values, best.horizon, best_config_seed)
     mkpath(fit.evaluator.config.output_dir)
     _write_json(joinpath(fit.evaluator.config.output_dir, "best_config.json"), candidate)
@@ -186,7 +238,12 @@ function fit_launcher(path::AbstractString; resume_from::Union{Nothing,AbstractS
              "replicate_seeds" => checkpoint.replicate_seeds,
              "min_successful_replicates" => get(checkpoint, :min_successful_replicates, fit.options.repetitions),
              "tolerance_met" => checkpoint.tolerance_met,
-             "score_tolerance" => fit.options.score_tolerance,
+             "status" => checkpoint.status,
+             "calibration_accepted" => checkpoint.accepted,
+             "adaptive_assessment" => get(checkpoint, :adaptive_assessment, nothing),
+             "adaptive_reference" => reference,
+             "review_horizons" => get(checkpoint, :review_horizons, Int[]),
+             "score_tolerance" => tolerance,
              "best_config_seed" => best_config_seed))
     finalists
 end

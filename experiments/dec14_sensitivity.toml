@@ -1,0 +1,108 @@
+# Paired scalar perturbations around dec14.json with temporal values held fixed.
+[launcher]
+project_dir = "${MOCOSSIM_LAUNCHER_DIR}"
+base_config = "dec14.json"
+output_dir = "../runs/dec14_sensitivity"
+threads = 1
+num_trajectories = 1
+timeout_seconds = 3600.0
+compiled_modules = true
+write_summary = false
+
+[execution]
+backend = "local"
+max_workers = 3
+progress = true
+progress_interval_seconds = 30.0
+
+[execution.slurm]
+cpus_per_task = 1
+memory = "6G"
+time_limit = "01:15:00"
+poll_interval_seconds = 10.0
+
+[search]
+horizons = [60, 298]
+# Here initial_radius is the fractional change to each scalar.
+initial_radius = 0.20
+repetitions = 3
+min_successful_replicates = 2
+seed = 20261214
+
+[scoring]
+smoothing_days = 7
+recent_days = 28
+recent_weight = 0.25
+bias_weight = 0.35
+recent_scale_floor_fraction = 0.25
+
+[[metrics]]
+name = "daily_detections"
+file = "../gt/daily_age_total_detections.csv"
+weight = 1.0
+
+[[metrics]]
+name = "daily_deaths"
+file = "../gt/daily_age_total_deaths.csv"
+weight = 1.0
+
+[[parameters]]
+path = "transmission_probabilities.age_coupling_param"
+lower = 0.20
+upper = 0.80
+
+[[parameters]]
+path = "transmission_probabilities.household"
+lower = 0.10
+upper = 0.50
+
+[[parameters]]
+path = "transmission_probabilities.school"
+lower = 0.05
+upper = 0.30
+
+[[parameters]]
+path = "transmission_probabilities.class"
+lower = 0.14
+upper = 0.40
+
+[[parameters]]
+path = "contact_tracing.probability"
+lower = 0.05
+upper = 0.90
+
+[[parameters]]
+path = "contact_tracing.detection_delay"
+lower = 0.5
+upper = 5.0
+
+[[parameters]]
+path = "contact_tracing.testing_time"
+lower = 0.25
+upper = 2.0
+
+[[parameters]]
+path = "mild_detection_prob"
+lower = 0.05
+upper = 0.40
+
+[[parameters]]
+path = "mild_detection_delay"
+lower = 1.0
+upper = 7.0
+
+[[parameters]]
+path = "household_params.quarantine_prob"
+lower = 0.05
+upper = 0.80
+
+[[parameters]]
+path = "household_params.trace_prob"
+lower = 0.05
+upper = 0.90
+
+[[parameters]]
+path = "imported_cases[1].params.num_infections"
+integer = true
+lower = 250
+upper = 750

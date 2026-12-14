@@ -29,6 +29,11 @@ _temporal_name(t, index) = Symbol(t.name, "_", index)
 # before horizon; at a breakpoint fit the interval ending there, not the next.
 _temporal_index(t, horizon) = searchsortedfirst(t.times, horizon)
 
+function _active_temporal_indices(t, horizon, refit_previous_intervals)
+    last = _temporal_index(t, horizon)
+    max(1, last - refit_previous_intervals):last
+end
+
 const TEMPORAL_INTERVAL_POLICY = "scored_prefix_v2"
 
 function _check_temporal_interval_policy(saved, temporal, horizons)
@@ -58,20 +63,22 @@ struct TemporalControls
     end
 end
 
-function _temporal_bounds(t, values, horizon, controls)
-    index = _temporal_index(t,horizon)
+_temporal_bounds(t, values, horizon, controls) =
+    _temporal_bounds_at(t, values, _temporal_index(t, horizon), controls)
+
+function _temporal_bounds_at(t, values, index, controls)
     controls.max_step === nothing && return (t.lower,t.upper)
     # There is no preceding interval for entry 1; anchor it to the seed value.
     anchor = index == 1 ? t.values[1] : values[_temporal_name(t,index-1)]
     (max(t.lower,anchor-controls.max_step), min(t.upper,anchor+controls.max_step))
 end
 
-function _constrain_temporal!(values, temporal, horizon, controls)
+function _constrain_temporal!(values, temporal, horizon, controls; refit_previous_intervals=0)
     controls.max_step === nothing && return values
-    for t in temporal
-        key = _temporal_name(t,_temporal_index(t,horizon))
-        lower,upper = _temporal_bounds(t,values,horizon,controls)
-        values[key] = clamp(values[key],lower,upper)
+    for t in temporal, index in _active_temporal_indices(t, horizon, refit_previous_intervals)
+        key = _temporal_name(t, index)
+        lower, upper = _temporal_bounds_at(t, values, index, controls)
+        values[key] = clamp(values[key], lower, upper)
     end
     values
 end
@@ -102,40 +109,51 @@ end
 _temporal_defaults(temporal) = Dict(_temporal_name(t, i) => t.values[i]
                                    for t in temporal for i in eachindex(t.values))
 
-function _active_parameters(parameters, temporal, horizon)
+function _active_parameters(parameters, temporal, horizon; refit_previous_intervals=0)
     isempty(temporal) && return parameters
     temporal_names = Set(p.name for p in _temporal_parameters(temporal))
-    active_names = Set(_temporal_name(t, _temporal_index(t, horizon)) for t in temporal)
+    active_names = Set(_temporal_name(t, index)
+                       for t in temporal for index in _active_temporal_indices(t, horizon, refit_previous_intervals))
     [p for p in parameters if !(p.name in temporal_names) || p.name in active_names]
 end
 
 # Histories stay attached to a survivor, including for fresh random proposals.
 function _random_proposal(rng, parameters, temporal, parents;
-                          horizon::Int=0, controls::TemporalControls=TemporalControls())
+                          horizon::Int=0, controls::TemporalControls=TemporalControls(),
+                          refit_previous_intervals=0)
     isempty(temporal) && return _random_values(rng, parameters)
     inherited = isempty(parents) ? _temporal_defaults(temporal) : copy(rand(rng, parents))
     controls.max_step === nothing && return merge!(inherited, _random_values(rng, parameters))
-    active = Dict(_temporal_name(t,_temporal_index(t,horizon))=>t for t in temporal)
+    active = [(t, index) for t in temporal for index in _active_temporal_indices(t, horizon, refit_previous_intervals)]
+    units = Dict(p.name => rand(rng) for p in parameters)
+    active_names = Set(_temporal_name(t, index) for (t, index) in active)
     for p in parameters
-        lower,upper = haskey(active,p.name) ? _temporal_bounds(active[p.name],inherited,horizon,controls) : (p.lower,p.upper)
-        u = rand(rng)
-        inherited[p.name] = p.scale == :log ? exp(log(lower)+u*(log(upper)-log(lower))) : lower+u*(upper-lower)
+        p.name in active_names || (inherited[p.name] = _value(p, units[p.name]))
+    end
+    for (t, index) in active
+        key = _temporal_name(t, index)
+        lower, upper = _temporal_bounds_at(t, inherited, index, controls)
+        u = units[key]
+        inherited[key] = t.scale == :log ? exp(log(lower) + u * (log(upper) - log(lower))) :
+                                          lower + u * (upper - lower)
     end
     inherited
 end
 
 function _mutate_proposal(rng, parent, parameters, radius, temporal;
-                          horizon::Int=0, controls::TemporalControls=TemporalControls())
+                          horizon::Int=0, controls::TemporalControls=TemporalControls(),
+                          refit_previous_intervals=0)
     isempty(temporal) && return _mutate(rng, parent, parameters, radius)
-    _constrain_temporal!(merge(copy(parent), _mutate(rng, parent, parameters, radius)),temporal,horizon,controls)
+    _constrain_temporal!(merge(copy(parent), _mutate(rng, parent, parameters, radius)), temporal, horizon, controls;
+                         refit_previous_intervals)
 end
 
-function _report_temporal_proposals(io, temporal, proposals, horizon, round, parent_count, random_count)
+function _report_temporal_proposals(io, temporal, proposals, horizon, round, parent_count, random_count;
+                                    refit_previous_intervals=0)
     isempty(temporal) && return
     mutated = length(proposals) - parent_count - random_count
     println(io, "day=$horizon round=$round retained=$parent_count random=$random_count mutated=$mutated")
-    for t in temporal
-        index = _temporal_index(t, horizon)
+    for t in temporal, index in _active_temporal_indices(t, horizon, refit_previous_intervals)
         name = _temporal_name(t, index)
         values = [p[name] for p in proposals]
         lower = index == 1 ? 0.0 : t.times[index-1]

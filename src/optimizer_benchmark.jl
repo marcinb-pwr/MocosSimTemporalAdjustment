@@ -200,9 +200,7 @@ function benchmark_launcher(profile::AbstractString; horizon::Union{Nothing,Int}
         original = evaluator.config
         settings = (; (key => (key == :output_dir ? joinpath(output, method, phase) :
                                getfield(original, key)) for key in fieldnames(LauncherConfig))...)
-        LauncherEvaluator(LauncherConfig(; settings...), evaluator.base, evaluator.parameter_paths,
-                          evaluator.integer_parameters, evaluator.targets, evaluator.smoothing_days,
-                          IdDict{Task,Any}())
+        _with_launcher_config(evaluator, LauncherConfig(; settings...))
     end
 
     results = _compare_optimizers(evaluator_for, parameters, decode, horizon, candidates, batch_size,

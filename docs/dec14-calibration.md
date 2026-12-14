@@ -1,0 +1,472 @@
+# Dec14 calibration
+
+## What happened in the two runs
+
+I reproduced all 1,320 completed evaluations using the repository's age-total
+GT files and trailing seven-day means. Dec2 has 1,000 completed evaluations,
+38 timeouts and 20 candidate directories without an evaluation report. Dec3
+has 320 completed evaluations and 22 timeouts. [Dec2 archive](https://github.com/marcinb-pwr/dec2-from-best-offline/tree/71b1ba83f93904070100a5f5397b7cf07e3bc8dc) · [Dec3 archive](https://github.com/marcinb-pwr/dec3/tree/8323f1bfa9852e0ed8eedf0331047dd75cd2fe6a)
+
+The Dec3 checkpoints used a tolerance of 0.40, a single seed and one round per
+horizon. Both archives used `require_tolerance = false`. Dec3 accepted the
+day-242 checkpoint at 0.514 and the day-284 checkpoint at 0.917. At day 298
+all 22 launchers timed out after 3,600 seconds, so the checkpoint had zero
+survivors. A replay of one timed-out configuration took 196 seconds on the
+Linux runner and scored 0.860 before regularization, with a cumulative dark
+figure of 3.53. The timeout's original cause was unavailable in the empty
+logs. [Dec3 checkpoints](https://github.com/marcinb-pwr/dec3/tree/8323f1bfa9852e0ed8eedf0331047dd75cd2fe6a/checkpoints) · [Timed-out candidate](https://github.com/marcinb-pwr/dec3/blob/8323f1bfa9852e0ed8eedf0331047dd75cd2fe6a/day_298_seed_625881213_18s1f7/evaluation.json)
+
+| Dec3 checkpoint | Selected run's data score | Score with regularization | Cumulative dark figure |
+|---|---:|---:|---:|
+| 228 | 0.308 | 0.449 | 3.75 |
+| 242 | 0.363 | 0.514 | 3.76 |
+| 256 | 0.605 | 0.734 | 3.78 |
+| 270 | 0.692 | 0.850 | 3.61 |
+| 284 | 0.768 | 0.917 | 3.53 |
+| 298 | — | — | — |
+
+The fit lost the decline around days 230–270. For days 271–284, the selected
+day-284 run exported 24,265 detections and 620 deaths. GT recorded 1,301 and 20.
+All 22 day-284 candidates had a cumulative dark figure in the 2.5–4 band. The
+case and death residuals moved together, and the spring detection peak within
+days 229–284 came 36 days late on the smoothed curves. [Day-284 candidate](https://github.com/marcinb-pwr/dec3/blob/8323f1bfa9852e0ed8eedf0331047dd75cd2fe6a/day_284_seed_813026117_UXGIsU/evaluation.json)
+
+Dec3 started with 500 imported infections versus Dec2's 350, lower mild
+detection and tracing probabilities, and a lower age-coupling coefficient.
+The best day-60 data scores were 0.369 for Dec3 and 1.051 for Dec2. The early
+cumulative dark figure exceeded 4 for all 46 Dec3 candidates through day 88.
+The settings changed together, so those archives alone cannot identify the
+effect of any single starting parameter. [Dec3 seed](https://github.com/marcinb-pwr/MocosSimTemporalAdjustment/blob/8236229646657a64fc8b061208b5d411ecf34b15/experiments/dec3.json) · [Dec2 seed](https://github.com/marcinb-pwr/MocosSimTemporalAdjustment/blob/8236229646657a64fc8b061208b5d411ecf34b15/experiments/config_best_offline.json)
+
+Dec2's lowest day-690 data score was 1.031. The candidate had 7.1% fewer
+cumulative detections and 20.2% more deaths than GT. During days 551–690 it
+averaged 30.5 excess deaths per day after smoothing. Removing a single mean
+offset over all 690 days would remove only 0.8% of the detections' squared
+error and 2.6% of the deaths' squared error. The cumulative dark figure was
+below 2.5 for all completed candidates from day 578 onward. The archive's
+`best_config.json` is the exported day-450 candidate. [Day-690 candidate](https://github.com/marcinb-pwr/dec2-from-best-offline/blob/71b1ba83f93904070100a5f5397b7cf07e3bc8dc/day_690_seed_568684823_caa5fc/evaluation.json) · [Dec2 exported configuration](https://github.com/marcinb-pwr/dec2-from-best-offline/blob/71b1ba83f93904070100a5f5397b7cf07e3bc8dc/best_config.json)
+
+Age groups give a test for the late Dec2 mortality bias. During days 551–690
+the simulation produced 5,290 deaths versus 1,050 in GT, with ages 60 and up
+accounting for 3,509 of the 4,240 excess deaths. Detections in those ages were
+about 1.5 times GT. The progression sampler on the pinned model receives
+strain and time since immunization, then uses age, sex and a binary immunity
+flag to select severity. Compare late-wave severity and vaccine protection
+against age-specific detections, deaths and independently aligned admissions
+before fitting a mortality correction. The repository's hospitalization CSV
+is a seven-day series. Match its aggregation and date origin before scoring
+against simulated daily admissions. [Progression sampler](https://github.com/marcinb-pwr/MocosSim/blob/ad945c004763f544da4f80d7ea433625147c29d6/src/params/progression.jl#L42-L97)
+
+## Fixes to use in Dec14
+
+- The plotting script now reads the targets and smoothing from the fit
+  profile. The previous default chart used the plain-name CSVs, while both
+  fits used the age-total CSVs. The plain-name death file totals 97 through
+  day 60 versus 455 in the age-total file. A checkpointed plot uses the
+  winning candidate and the available replicate closest to its median. The
+  plotted replicate represents one trajectory.
+- The objective uses 75% prefix normalized RMSE plus 25% recent 28-day
+  normalized RMSE and 0.35 times absolute recent normalized mean error, per
+  metric. The recent denominator has a floor of 25% of the prefix scale and
+  one count. The evaluation reports retain the original prefix score, the
+  signed mean error and the net count difference on matched scored days.
+  The dark figure is reported for the prefix and recent window.
+- Start at day 60 with both elapsed 30-day intervals eligible. Refit the
+  active and preceding interval at later checkpoints, with a 0.14 initial
+  proposal radius and three paired seeds per candidate. Dec3's radius had
+  already shrunk to 0.00356 at day 256. Dec14 learns the combined score
+  threshold at each horizon and widens the search when the first round misses
+  it. The original prefix-only score is still available for comparison to Dec3.
+- Inspect the daily and cumulative residuals together. A flat cumulative
+  difference points to earlier counts or initialization. A moving cumulative
+  residual points to current rate bias. When cases and deaths drift together,
+  test the timing of the change in community transmission and its lead time
+  to deaths. When the streams disagree, check ascertainment, reporting dates,
+  age mix and hospitalization or mortality calibration.
+
+The pinned model applies `infection_modulation` to age-coupled and constant
+community contacts. School, class and household contacts accounted for about
+82% of exported infections in days 271–298 in the replay with the day-216
+breakpoint. The same replay exported 688 school or class contacts during
+the configured day-100 to day-158 closure. The kernels shorten the contact
+window at holiday boundaries and then draw from the current simulation
+time. Compare executed school contact timestamps with the fixed calendar
+to check how the kernels handle those boundaries.
+[Community modulation](https://github.com/marcinb-pwr/MocosSim/blob/ad945c004763f544da4f80d7ea433625147c29d6/src/params/modulations.jl#L125-L140) · [School and class kernels](https://github.com/marcinb-pwr/MocosSim/blob/ad945c004763f544da4f80d7ea433625147c29d6/src/infection_kernels.jl#L210-L329)
+
+The launcher has a separate measurement problem. A replay reproduced the
+archived day-284 arrays exactly. Extending that identical configuration and
+seed to day 298 changed 199 detection days and 267 infection days in the
+first 284 days, while the death and hospitalization series were identical
+over that prefix. The launcher takes the latest infection and detection per
+person at export time, so reinfections can rewrite old counts. An episode-based
+export should tally successful events at their event time and preserve
+prefixes. Use a same-seed prefix replay to verify it. Use testing or prevalence
+data to calibrate ascertainment after that check. The recent ratio is also
+sensitive to the lag from infection to detection at the window boundary.
+[Launcher daily export](https://github.com/marcinb-pwr/MocosSimLauncher/blob/af4f6ccb020e9168825280d9583c947617f5d3d6/src/outputs/daily_trajectories.jl#L72-L85) · [Detection callback](https://github.com/marcinb-pwr/MocosSimLauncher/blob/af4f6ccb020e9168825280d9583c947617f5d3d6/src/callback.jl#L82-L98)
+
+To repeat the exporter check, run the launcher twice with the same candidate
+and seed, changing only `stop_simulation_time`. Keep each candidate JSON and
+daily output in its run directory. The audit prints the first changed day and
+count totals. A changed prefix exits with status 1.
+
+```bash
+julia --project=. scripts/check_prefix_stability.jl SHORT_RUN_DIR LONG_RUN_DIR
+```
+
+## Starting point and replay results
+
+`experiments/dec14.json` starts with the selected Dec3 day-284 configuration.
+The baseline treats `household_params.holidays_start_stop` as a fixed
+input. It matches `experiments/config_baseline.json` and every archived
+candidate from Dec2 and Dec3. The community modulation values for
+[180, 210), [210, 240), [240, 270) and [270, 300) are 0.56, 0.46, 0.24 and
+0.184. The last two values were 0.30 and 0.23 in the initial Dec14 seed.
+Reducing them by 20% improved the day-298 fit on both paired seeds.
+The day-60 infection, detection, death and hospitalization series matched
+exactly between the initial and current seeds on two paired replays.
+The fixed-calendar replays used Julia 1.7.0, launcher revision
+`af4f6cc`, model revision `ad945c0` and the downloaded LFS inputs. The table
+reports data scores before temporal regularization.
+
+| Day-298 replay | Paired seed | Prefix score | Dec14 data score | Latest 28 days, excess detections | Excess deaths |
+|---|---:|---:|---:|---:|---:|
+| Dec3 day-284 configuration | 813026117 | 0.831 | 4.045 | 41,454 | 1,071 |
+| Initial Dec14 seed | 813026117 | 0.656 | 0.827 | 6,293 | 53 |
+| Dec3 day-284 configuration | 941475719 | 0.834 | 4.192 | 42,481 | 1,127 |
+| Initial Dec14 seed | 941475719 | 0.617 | 0.838 | 6,636 | 65 |
+| Current Dec14 seed | 813026117 | 0.655 | 0.753 | 4,930 | 41 |
+| Current Dec14 seed | 941475719 | 0.617 | 0.751 | 5,587 | 38 |
+| Initial Dec14 seed with lower school and class parameters | 813026117 | 0.480 | 0.579 | 3,966 | 40 |
+| Same lower school and class parameters on the second paired seed | 941475719 | 0.482 | 0.607 | 3,928 | 60 |
+| Dec3 day-242 configuration with a day-216 breakpoint and a stronger decline | 717713257 | 0.356 | 0.807 | 8,130 | 111 |
+| Same day-216 configuration with a further community reduction around day 251 | 717713257 | 0.351 | 0.671 | 6,629 | 69 |
+| Same day-251 reduction with class transmission set to 0.23 | 717713257 | 0.467 | 0.630 | 4,371 | 57 |
+| Same day-251 reduction with class transmission set to 0.17 | 717713257 | 0.534 | 0.593 | 2,242 | 57 |
+| Same day-251 reduction with class transmission set to 0.14 | 717713257 | 0.546 | 0.556 | 1,622 | 53 |
+
+The best fixed-calendar day-298 score was 0.576 including temporal
+regularization, above the earlier 0.40 target. Lowering class transmission from
+0.3065 to 0.14 after selecting the day-251 community schedule reduced the
+latest 28 days' excess detections by 5,007 on the paired seed. The prefix
+data score rose from 0.351 to 0.546. Dec14 fits the temporal modulation
+vectors against both the prefix and the recent window.
+
+## Sensitivity screen
+
+The December replays use MocosSimLauncher `mbodych/class_and_school` at
+`af4f6cc` and MocosSim `codex/preserve-quarantine-observation` at `ad945c0`.
+The older model branch `saxony_classes_infection_mod_alternative` at `793ab54`
+is its ancestor. The two later model commits preserve observation when
+infection starts during quarantine and allow forward tracing of recovered
+contacts. The launcher's `4c0149d` setup revision has the same source as
+`af4f6cc`, with a different default model entry in its manifest. The model
+pin in the setup selects the quarantine and tracing fixes. [Launcher revision](https://github.com/marcinb-pwr/MocosSimLauncher/tree/af4f6ccb020e9168825280d9583c947617f5d3d6) · [Model revisions](https://github.com/marcinb-pwr/MocosSim/compare/793ab542ca33705762f8d52481608a39749d1d5b...ad945c004763f544da4f80d7ea433625147c29d6)
+
+Run the model pin before instantiation on a clean launcher checkout. The
+upstream launcher manifest has a model commit ID in its tree field. The model
+pin resolves it to the correct tree, `9a763c3dc29dd0d6330cdbacb776837bcb4702a5`.
+
+```bash
+git -C "$MOCOSSIM_LAUNCHER_DIR" rev-parse HEAD
+julia --project="$MOCOSSIM_LAUNCHER_DIR" -e '
+using Pkg
+model = only(p for p in values(Pkg.dependencies()) if p.name == "MocosSim")
+@show model.git_revision model.tree_hash
+'
+```
+
+Adamik et al. varied an outside-household contact rate and mild case
+ascertainment followed by household quarantine. They assumed a two-day
+delay from symptoms to mild detection in that scenario. Bracher et al.
+evaluated real-time case and death forecasts and interval coverage in
+Germany and Poland. ForecastHub lists the `MOCOS-agent1` submission.
+Krueger et al. studied contact restrictions, variants, vaccination and waning
+in a VAP-SIRS model. These papers motivate the contact and testing hypotheses,
+the forward validation and an independently supported variant schedule.
+[Adamik et al. preprint](https://doi.org/10.1101/2020.03.25.20043109) · [Bracher et al.](https://doi.org/10.1038/s43856-022-00191-8) · [ForecastHub model listing](https://github.com/KITmetricslab/forecasthub-archive/blob/3e0b888118a6f98e29fb92b7f564389b5d00e884/src/app/models/contributors.ts) · [Krueger et al.](https://doi.org/10.1038/s43856-022-00084-w)
+
+The Polish surveillance preprint used 16,115 records to bound undetected
+infections jointly with age-specific severity and household secondary attack
+rates. Its estimates assume household contacts of detected cases are tested
+and severe cases are diagnosed. The earlier bounds preprint addresses the
+same relationship. For Saxony, use local household and severity observations
+to constrain ascertainment. In the Contreras et al. preprint, effective
+household size explained about 41% of cross-country variation in first-year
+cumulative incidence. Preserve the Saxony household-size distribution and
+compare simulated secondary attack rates by household size and age before
+retuning the household coefficient.
+[Polish surveillance preprint](https://doi.org/10.1101/2020.10.29.20222513) · [Bounds preprint](https://doi.org/10.13140/RG.2.2.30750.77124) · [Contreras et al. preprint](https://arxiv.org/abs/2602.15447)
+
+Sherratt et al. compared weekly case and death forecasts using predictive
+interval coverage and the weighted interval score. For a held-out Saxony
+window, freeze the fitted candidates and evaluate the distribution across
+fresh seeds for both targets. The training score measures fit. A separate
+forecast score and interval coverage measure generalization.
+[Sherratt et al.](https://elifesciences.org/articles/81916)
+
+| Setting | What to check in Dec14 |
+|---|---|
+| `transmission_probabilities.age_coupling_param`, `.household`, `.school`, `.class` | Compare cases and deaths together, then use age-specific residuals and contact-type counts. The community coefficient and `infection_modulation` both scale community contacts. The school calendar stays fixed. |
+| `mild_detection_prob`, `mild_detection_delay` | The model starts the exponential delay when the person becomes infectious. Compare the resulting symptom-to-detection distribution with observed delays. Detection also triggers quarantine and tracing, so changing ascertainment can affect infections and later deaths. |
+| `contact_tracing.probability`, `.detection_delay`, `.testing_time` | Separate the probability and wait for forward or backward tracing from the additional testing wait after a contact is traced. Compare with tracing logs where available. |
+| `household_params.quarantine_prob`, `.trace_prob` | Compare quarantine and tracing of household members after a case is identified. These are separate from the household contact rate and from each other. |
+| `imported_cases[1].params.num_infections` | Check the day-zero seeding count against the early-wave fit. Import times, other introductions and strain multipliers are fixed in the first screen. Delta and Omicron are introduced after day 298. |
+
+Base mild detection and tracing probabilities are multiplied by their
+temporal modulations. When freeing a base scalar in a joint fit, anchor its
+modulation's reference interval or fix the scalar from independent data. The
+same trade-off applies to the age-coupling coefficient and community
+modulation. The two age-total targets give weak separation between these
+effects. Age-specific detections and deaths, measured delays, household
+secondary attack rates and independent ascertainment estimates add checks.
+[Launcher parameter mapping](https://github.com/marcinb-pwr/MocosSimLauncher/blob/af4f6ccb020e9168825280d9583c947617f5d3d6/src/load_params.jl#L107-L125) · [Model modulation and delays](https://github.com/marcinb-pwr/MocosSim/blob/ad945c004763f544da4f80d7ea433625147c29d6/src/simparams.jl#L176-L182) · [Infectiousness event](https://github.com/marcinb-pwr/MocosSim/blob/ad945c004763f544da4f80d7ea433625147c29d6/src/event_execution.jl#L132-L177) · [Detection and test events](https://github.com/marcinb-pwr/MocosSim/blob/ad945c004763f544da4f80d7ea433625147c29d6/src/event_execution.jl#L327-L364)
+
+Run the screen from the optimizer repository root. It launches each horizon
+separately, keeping the school calendar and temporal vectors from `dec14.json`.
+It runs a control and a 20% change in each direction per scalar on the same
+three seeds per candidate. The bounds in the profile govern these trial
+perturbations. The same data objective is used at every horizon.
+
+```bash
+julia --project=. scripts/screen_launcher.jl experiments/dec14_sensitivity.toml --check
+julia --project=. scripts/screen_launcher.jl experiments/dec14_sensitivity.toml
+```
+
+The full screen schedules 150 launches. Set `execution.backend = "slurm"`
+in the sensitivity profile to use the same throttled arrays as the fit.
+The screen saves a report per horizon under `runs/dec14_sensitivity/`, with
+raw replicate scores and per-seed deltas from the control. A negative delta
+lowers the data score. At least two successful pairs are needed for a median
+delta. Each launch also saves `evaluation.json` with the signed case and
+death residuals and the simulated dark figure. Compare the signed residuals
+before promoting a candidate, then check selected joint changes with fresh
+seeds and a later held-out interval.
+
+### Pilot results
+
+The first day-298 screen ran 12 individual perturbations from the initial
+Dec14 configuration with seed `813026117`. The table shows the Dec14 data
+objective before temporal regularization. The two rows for time-local
+changes are separate paired replays.
+
+| Day-298 change | Data score | Detections, days 271–298, sim − GT | Deaths, days 271–298, sim − GT |
+|---|---:|---:|---:|
+| Control | 0.827 | +6,293 | +53 |
+| Mild detection probability −20% | 0.763 | +4,473 | +70 |
+| Initial imports 500 → 400 | 0.975 | +8,943 | +98 |
+| Household contact coefficient −20% | 1.028 | +12,378 | +100 |
+| Age-coupling coefficient −20% throughout | 2.026 | +27,218 | +180 |
+| Community modulation −20% in [240, 300) | 0.753 | +4,930 | +41 |
+| Sustain the [210, 240) tracing modulation in [240, 300) | 0.828 | +6,621 | +44 |
+
+On a second paired day-298 seed, lower mild detection improved the data score
+from 0.838 to 0.765 and cut the late detection excess from 6,636 to 5,371.
+It also increased the cumulative simulated dark figure on both seeds, from
+3.43 to 3.75 and from 3.45 to 3.81. In the day-60 screen, the same change
+raised the score on both paired seeds from 0.357 to 0.426 and from 0.322 to
+0.402. Increasing mild detection by 20% lowered the day-60 scores to 0.240
+and 0.262, and raised the day-298 score to 0.975 on the first seed. This
+supports calibrating mild ascertainment by period with the case and death
+series and independent testing data.
+
+Increasing the household coefficient by 20% lowered the two day-60 scores
+to 0.266 and 0.264. It also reduced both late residuals in the two day-298
+replays. The earlier fit worsened enough to raise the data scores to 0.893
+and 0.932. Lowering school and class together improved both day-298 tests and
+gave day-60 data scores of 0.440 and 0.312. Adding stronger early detection
+and weaker late detection to the late community change gave day-298 scores
+of 0.720 and 0.832. The simpler late community change improved both seeds.
+
+Sustaining tracing lowered the recent dark figure from 4.08 to 3.27 on the
+first seed, with little change in the data score. The recent dark figure
+mixes ascertainment, infection-to-detection lag and changing incidence.
+The change in that ratio alone gives little evidence about fit quality.
+
+## Cumulative checkpoints and adaptive tolerance
+
+At each fit horizon, record the signed cumulative count error for cases and
+deaths separately. At selected checkpoints, also score the change in each
+cumulative error since the previous checkpoint and over the latest two
+nonoverlapping 14-day blocks. Compute those differences within each current
+replicate, using the same observed days for simulation and GT. Archived
+checkpoint winners use different configurations and seeds, and the launcher
+can rewrite the detection prefix when the horizon extends.
+
+| Dec3 checkpoint | Selected score | Cumulative case error | Latest 14-day case error | Latest 14-day death error |
+|---|---:|---:|---:|---:|
+| 144 | 0.394 | +6,810 | +3,904 | +276 |
+| 158 | 0.381 | −9,785 | +1,753 | +436 |
+| 242 | 0.514 | −10,838 | +15,891 | +349 |
+
+At day 158, each of the 16 completed candidates exported at least 256
+excess deaths in the latest 14 days, against 402 observed deaths. A later
+excess can cancel an early deficit in the cumulative count while worsening
+the fit around a turning point. Use a separate limit for each target's new
+bias as well as a limit on the carried cumulative error. Rank comparable
+candidates by the size of their normalized phase errors. Recheck earlier
+accepted anchor limits whenever a candidate refits those periods.
+[Dec3 checkpoints](https://github.com/marcinb-pwr/dec3/tree/8323f1bfa9852e0ed8eedf0331047dd75cd2fe6a/checkpoints)
+
+The two-year profile retains the early horizons through day 300, then
+fits at roughly 14-day intervals through day 730. Cumulative anchors
+at 120, 150, 210, 240 and 298 cover the first two waves and the low
+period where Dec3 stalled. Later anchors at 396, 480, 508, 606, 634, 704
+and 730 cover the late waves and troughs. Observed case peaks around
+days 449, 566 and 687 and death peaks around 454, 563 and 691 guided the
+placement. The baseline school calendar continues to come from `dec14.json`.
+
+For each window and outcome, the gate compares the median absolute count
+error across successful seeds with a count allowance. The starting allowance
+is the largest of the configured fraction of the observed total, twice
+its square root, and the absolute count floor scaled by the square root
+of the window length relative to 14 days. The floor is at least 150 cases
+or 20 deaths in the bundled profile. These are exploratory bands. The
+hard limit is twice the allowance. Signed seed-level errors are reported
+alongside the magnitude, so opposing errors cannot cancel across seeds.
+
+Dec14 runs in `autonomous` mode. At each horizon it measures the best
+incoming candidate's score on that horizon's paired seeds. With a hard count
+breach or worsening recent bias, it sets the threshold 5% below that reference.
+Otherwise it adds an allowance based on the median absolute deviation across
+successful seed losses, capped at 15% of the reference score. It holds the
+threshold fixed while comparing proposals and retrying the stage. If the
+incoming candidates all fail evaluation, the first finite batch supplies the
+reference.
+
+- Confirm the stage when its learned score limit and all count allowances
+  pass. A hard breach on either target or worsening same-sign bias across
+  a majority of seeds still requires repair.
+- After a miss, the second round widens the proposal radius by up to a
+  factor of two and opens one more earlier temporal interval. When a whole
+  batch fails, the controller retries that batch once on the same seeds
+  with fewer workers, within the same horizon.
+- A modest miss can advance provisionally by at most 14 days when
+  cumulative and phase errors are within their allowances and recent bias
+  is small or receding. Provisional advancement still requires another
+  horizon. If the budget is spent with a finite candidate outside these
+  rules, the run retains the best ranked candidates and advances marked
+  `needs_review`. An exhausted stage with no finite candidate saves the
+  failure checkpoint and stops.
+
+Each `stage_*.json` records the reference, learned threshold, count errors
+by seed and decision. An autonomous run resumes past a recorded review
+stage. The final `fit_result.json` reports the status at day 730, its score
+and threshold, and the earlier review horizons. A completed run can therefore
+have unresolved discrepancies. Fresh-seed validation uses the saved threshold
+at the validated horizon and checks the count allowances again.
+
+The archive audit rescores completed trajectories with the Dec14 data
+objective. It evaluates each candidate with its available archived seeds.
+As the archive lacks a live reference batch for this policy, the audit picks
+a reference by run path order, independently of its score. It checks the
+decisions on saved outputs. In Dec3, the learned thresholds at days 116 and
+158 were 0.359 and 0.534. All 16 day-158 candidates and all 22 day-242
+candidates still needed refitting. The 22 day-298 timeouts stayed separate.
+In Dec2, all 16 day-690 candidates needed refitting.
+
+```bash
+julia --project=. scripts/audit_checkpoints.jl experiments/dec14.toml /path/to/dec3 dec3-audit.json
+julia --project=. scripts/audit_checkpoints.jl experiments/dec14.toml /path/to/dec2-from-best-offline dec2-audit.json
+```
+
+The simulated infection-to-detection ratio fell from 3.71 in days 89–112
+to 2.94 in days 113–140 within the day-144 replay. Ascertainment depends on
+the infection-to-detection lag during a decline. Compare detections from the
+same infection cohort after follow-up, and constrain latent infection totals
+using independent serology or age-specific admissions and severity data.
+The launcher still uses its latest-per-person export. Episode-based exports
+and fresh seeds would improve the interpretation of cumulative case errors
+across horizons. The adaptive controller records such discrepancies without
+certifying a stage with count errors outside its allowances.
+
+## Run and validate
+
+Use the [bundled Saxony setup](../README.md#set-up-the-bundled-saxony-profiles),
+including Julia 1.7.0, downloaded LFS inputs and both package environments.
+The profile ends at day 730. A reduced day-60 search on the initial Dec14
+seed completed all nine launches and passed the nominal gate at 0.389, with
+a median data score of 0.380 over three seeds.
+In a two-seed Saxony pilot of autonomous mode, day 60 was confirmed with
+a score of 0.411 against a learned threshold of 0.433. The controller
+advanced to day 74 with a score of 0.264 against a learned threshold of
+0.272. Its median recent detection excess was 3,751 against an allowance
+of 3,230. The controller widened the search and then recorded the result
+as `needs_review` when the count checks remained outside their allowances.
+The day-730 adapter and fresh-seed validation pass with a launcher fixture.
+One Saxony control replay completed day 690 in about 14 minutes. The day-730
+control replay reached the 15-minute probe timeout. The bundled profile uses
+a longer timeout for the fit.
+
+```bash
+julia --project=. scripts/fit_launcher.jl experiments/dec14.toml --check
+julia --project=. scripts/fit_launcher.jl experiments/dec14.toml &&
+julia --project=. scripts/validate_launcher.jl experiments/dec14.toml \
+  runs/dec14-autonomous/checkpoints/stage_044_day_730.jls 5 3
+```
+
+Inspect recent signed bias across validation seeds and the reported review
+horizons. Use `--resume` after interruption to continue from the last
+completed stage. For a larger search budget, use `--warm-start` on a
+review or failed checkpoint. An empty stage checkpoint records its incoming
+candidates for a retry on the same seeds. Use separate output directories
+for alternative profiles.
+
+### Simulator state and storage
+
+The fit checkpoint contains the optimizer's candidates and seeds. A simulator
+checkpoint also contains the population state, event queue, RNG and callbacks.
+One compressed state saved at day 45 occupied 1.33 GiB in the Saxony test.
+The day-690 daily result occupied 0.41 MiB. Eight distinct histories at three
+seeds would take about 32 GiB per saved boundary at the measured state size.
+
+The pinned launcher restored the saved callback's day-60 stop time when
+asked to resume that state through day 74. Updating the restored callback's
+limits in a separate test checkout produced all 74 days. The infection,
+detection, death and hospitalization series matched a fresh run exactly,
+including when all three temporal modulations changed starting at day 60.
+For that short test, the fresh run took about 108 seconds and the resumed run
+about 125 seconds. This test did not measure the cost of saving or restoring
+a late checkpoint. [Launcher resume path](https://github.com/marcinb-pwr/MocosSimLauncher/blob/af4f6ccb020e9168825280d9583c947617f5d3d6/src/MocosSimLauncher.jl#L84-L90) · [Callback restoration](https://github.com/marcinb-pwr/MocosSimLauncher/blob/af4f6ccb020e9168825280d9583c947617f5d3d6/src/MocosSimLauncher.jl#L204-L222)
+
+Under a tight disk quota, keep daily results and consider reuse of completed
+evaluations for an identical configuration, horizon and seed. If temporary
+scratch space is available, a useful next measurement is one state shared by
+suffix runs for a single seed. At day 704, a candidate that refits the previous
+30-day interval may change parameters from day 660. The saved state must be
+strictly earlier than the first actual parameter change. A different seed or
+an earlier parameter change requires its own compatible state. Current fit
+stages sample new paired seeds, so cross-stage reuse also requires a paired
+training-seed policy with separate fresh-seed validation.
+
+Measure the time to the common boundary, plus the time to save and load it.
+If the state is already available, each suffix run gains only the time to the
+boundary minus the load time. If the state is created on demand, the prefix
+and write costs are paid once. For a wall-clock comparison, run the same
+candidate batch at the same concurrency and include disk contention during
+loads. Storage is useful only where the same prefix can serve several runs.
+
+### Slurm
+
+Set `execution.backend = "slurm"` in the Dec14 profile and add account or
+partition options under `execution.slurm.sbatch_args` if required by the
+cluster. The initial request is one CPU, 6 GiB and 4 hours 30 minutes per
+simulation, with a launcher timeout of 4 hours. An array task evaluates one
+candidate and seed, so three seeds can run concurrently. At most three
+tasks run per array with the bundled settings. The fit, launcher, inputs, depot
+and output paths must be shared between the controller and compute nodes.
+Submit the controller from the optimizer repository root.
+
+```bash
+sbatch --job-name=dec14-controller --cpus-per-task=1 --mem=4G --time=1-00:00:00 \
+  --wrap='julia --startup-file=no --project=. scripts/fit_launcher.jl experiments/dec14.toml'
+```
+
+The controller retains per-seed reports and logs after it exits. Julia records
+the launcher runtime and termination signal. Use the cluster's job accounting
+to measure elapsed time and peak RSS before scaling concurrency. Run the first
+array with a small horizon and candidate budget to verify the site's nested
+submission rules. The controller's wall time depends on the number of stages
+it can complete in one allocation. Resume at the last completed stage after
+an allocation ends, using the same profile settings.
