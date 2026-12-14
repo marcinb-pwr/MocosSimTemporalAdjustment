@@ -18,7 +18,10 @@
             "metrics" => [Dict("name" => "daily_detections", "file" => "observed.csv")],
             "scoring" => Dict("smoothing_days" => 1, "recent_days" => 2))
         open(io -> TOML.print(io, raw), joinpath(directory, "fit.toml"), "w")
-        raw["starting_point"] = Dict("validation_repetitions" => 1, "fit_profile" => "fit.toml")
+        raw["starting_point"] = Dict("validation_repetitions" => 1, "fit_profile" => "fit.toml",
+            "wide" => Dict("random_starts" => 99, "survivors" => 9, "repetitions" => 3,
+                           "min_successful_replicates" => 2, "validation_repetitions" => 10,
+                           "validation_min_pairs" => 8, "max_workers" => 100, "seed" => 3))
         path = joinpath(directory, "start.toml")
         open(io -> TOML.print(io, raw), path, "w")
 
@@ -27,6 +30,14 @@
         @test isempty(intersect(plan.screen_seeds, plan.validation_seeds))
         @test !ispath(plan.fit.evaluator.config.output_dir)
         @test last(plan.proposals)[:school] ≈ 0.3
+        wide = search_starting_point(path; check=true, wide=true)
+        @test (wide.max_screen, wide.max_validation) == (600, 300)
+        @test wide.fit.execution.max_workers == 100
+        @test (wide.screen_pairs, wide.validation_pairs, wide.validation_majority) == (2, 8, 6)
+        @test isempty(intersect(wide.screen_seeds, wide.validation_seeds))
+        @test isempty(intersect(vcat(wide.screen_seeds, wide.validation_seeds),
+                               vcat(plan.screen_seeds, plan.validation_seeds)))
+        @test !ispath(wide.fit.evaluator.config.output_dir)
         result = search_starting_point(path)
         @test result.status == "validated"
         report = JSON.parsefile(joinpath(result.directory, "starting_point_result.json"))
@@ -55,7 +66,7 @@ end
     trial = Dict(:a => 0.4, :b => 5.0)
     target = MetricTarget("daily_deaths", fill(10.0, 6))
     plan = (; fit=(; evaluator=(; targets=[target], scoring=ScoringOptions(recent_days=2))),
-        proposals=[center, trial], validation_horizons=[2, 4, 6], validation_pairs=2,
+        proposals=[center, trial], validation_horizons=[2, 4, 6], validation_majority=2,
         relative_count_allowance=0.05, floors=Dict("daily_deaths" => 1.0),
         max_score_regression=0.03, minimum_improvement=0.02)
     function run_report(score, recent_loss, error)
@@ -78,4 +89,15 @@ end
     @test !MTA._starting_validated(plan, (; complete=true, evidence=[prefix, prefix, end_window]))
     delete!(reports, (3, trial))
     @test !MTA._starting_comparison(plan, reports, trial, [1, 2, 3], 6, 2).enough_pairs
+end
+
+@testset "validation coverage and improving seeds" begin
+    plan = (; minimum_improvement=0.02, max_score_regression=0.03, validation_majority=6)
+    window = (; median_delta=-0.06, count_errors=[], deltas=[-0.1, -0.1, -0.1, -0.1,
+        -0.03, -0.03, 0.01, 0.02, nothing, nothing])
+    row = (; complete=true, evidence=fill(window, 3))
+    @test MTA._starting_validated(plan, row)
+    @test !MTA._starting_validated(plan, merge(row, (; complete=false)))
+    window.deltas[6] = 0.01
+    @test !MTA._starting_validated(plan, row)
 end

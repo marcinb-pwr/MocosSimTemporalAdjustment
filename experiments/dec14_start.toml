@@ -42,6 +42,17 @@ max_score_regression = 0.03
 relative_count_allowance = 0.05
 fit_profile = "dec14.toml"
 
+[starting_point.wide]
+# Resource and sampling overrides used with --wide.
+random_starts = 99
+survivors = 9
+repetitions = 3
+min_successful_replicates = 2
+validation_repetitions = 10
+validation_min_pairs = 8
+seed = 2026121402
+max_workers = 100
+
 [starting_point.count_floors]
 daily_detections = 150
 daily_deaths = 20

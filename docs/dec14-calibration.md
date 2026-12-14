@@ -293,19 +293,20 @@ misses a nonlinear response. The late Dec3 replays also show that a change
 can improve detections while increasing the death residual. The Dec2
 cumulative residuals motivate checking each outcome's count bias separately.
 
-`experiments/dec14_start.toml` tests 16 joint changes to community, household
-and class transmission, mild detection and tracing. Eight draws use ranges
-within 10% of the baseline values. Eight span the parameter bounds in the
-profile. Within each set, a Latin hypercube samples different parts of each
-parameter range. The experiment keeps the Saxony school calendar, import
-schedule, severity settings and temporal modulation vectors from
-`dec14.json`.
+`experiments/dec14_start.toml` tests joint changes to community, household
+and class transmission, mild detection and tracing. The default pilot has
+16 alternatives. Use `--wide` to sample 99 alternatives with a separate
+seed list. The pilot draws eight alternatives within 10% of the baseline
+values and eight across the profile's bounds. The wide search draws 49
+and 50 respectively. Within each set, a Latin hypercube samples different
+parts of each parameter range. Both use the Saxony school calendar, import
+schedule, severity settings and temporal modulation vectors from `dec14.json`.
 
-| Phase | Simulation count |
-|---|---:|
-| Screen `dec14.json` and 16 alternatives on two paired seeds at days 60 and 298 | 68 |
-| Validate the control and up to three finalists on three fresh paired seeds at days 60, 298 and 360 | Up to 36 |
-| Total | Up to 104 |
+| Phase | Pilot | Wide |
+|---|---:|---:|
+| Screen the control and alternatives at days 60 and 298 | 17 × 2 seeds × 2 horizons = 68 | 100 × 3 seeds × 2 horizons = 600 |
+| Validate the control and finalists at days 60, 298 and 360 | Up to 4 × 3 fresh seeds × 3 horizons = 36 | Up to 10 × 10 fresh seeds × 3 horizons = 300 |
+| Total | Up to 104 | Up to 900 |
 
 Each horizon is a separate launcher run. The screen ranks candidates on
 their paired losses relative to the control at both horizons and prefers
@@ -315,7 +316,10 @@ seven-day smoother using days from 327 onward. Days 60 and 298 use the same
 data score as the screen.
 
 The validated starting point must reduce the paired median day-298 loss by
-at least 0.02 and improve it on at least two fresh seeds. The median loss
+at least 0.02 and improve it on a majority of the scheduled fresh seeds.
+That requires improvement on at least two of three seeds in the pilot or
+six of ten in the wide search. The wide search also requires at least
+eight successful pairs at each validation horizon. The median loss
 increase at each horizon may be at most 0.03. For detections and deaths
 separately, validation compares the absolute signed count bias on each
 paired seed. The median added count error in each window may be at most
@@ -326,17 +330,22 @@ reports as a diagnostic.
 
 With the [bundled Saxony setup](../README.md#set-up-the-bundled-saxony-profiles)
 in place, preflight from the optimizer repository root and submit the
-controller. Add any cluster account and partition options to both the
-controller command and `execution.slurm.sbatch_args`.
+controller. Omit `--wide` for the pilot. Add any cluster account and
+partition options to both the controller command and
+`execution.slurm.sbatch_args`.
 
 ```bash
-julia --startup-file=no --project=. scripts/search_starting_point.jl experiments/dec14_start.toml --check
+julia --startup-file=no --project=. scripts/search_starting_point.jl experiments/dec14_start.toml --wide --check
 sbatch --job-name=dec14-start --cpus-per-task=1 --mem=4G --time=1-00:00:00 \
-  --wrap='julia --startup-file=no --project=. scripts/search_starting_point.jl experiments/dec14_start.toml'
+  --wrap='julia --startup-file=no --project=. scripts/search_starting_point.jl experiments/dec14_start.toml --wide'
 ```
 
-The profile defaults to at most six simultaneous array tasks at 6 GiB per
-task. It stores daily results and logs under `runs/dec14-start/`. Each run
+The pilot allows six simultaneous array tasks. The wide search submits 300
+tasks per screening horizon and up to 100 per validation horizon. Slurm
+limits concurrent tasks to 100, with one CPU and 6 GiB requested per task.
+Edit `starting_point.wide.max_workers` to lower that limit. The wide search
+saves its results under `runs/dec14-start/start_wide_*/`. Both modes store
+daily outputs and logs. Each run
 writes `screen_result.json` and `starting_point_result.json` with horizon,
 seed and signed residual evidence. A validated winner produces
 `starting_config.json` and `fit_from_start.toml` in the same directory.
