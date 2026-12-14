@@ -1,0 +1,89 @@
+# Fast temporal exploration using the best offline configuration as the seed.
+# Paths are relative to this TOML file. ${VARIABLE} placeholders are expanded.
+[launcher]
+project_dir = "${MOCOSSIM_LAUNCHER_DIR}"
+base_config = "config_best_offline.json"
+# Input paths inside the seed JSON are relative to the seed JSON's directory.
+output_dir = "../runs/dec2-from-best-offline"
+# One trajectory is simulated by one thread. More threads allocate extra simulation states.
+threads = 1
+num_trajectories = 1
+timeout_seconds = 18000.0
+compiled_modules = true
+write_summary = false
+
+[execution]
+# Candidate concurrency; alias for execution.max_workers. One thread per launcher.
+batch_size = 8
+progress = true
+progress_interval_seconds = 30.0
+
+[temporal_constraints]
+# Absolute change from the preceding interval, in modulation-value units.
+# Entry 1 is anchored to its baseline value. Earlier intervals stay frozen.
+max_step = 0.15
+smoothness_weight = 0.20
+reversal_weight = 0.10
+
+[search]
+optimizer = "bayesian"
+bayesian_batch_size = 8
+# Keep the completed prefix from stage_029_day_450.jls, then continue at 466.
+# 60:14:450 does not land on 450, so list that final existing horizon explicitly.
+horizons = [60, 74, 88, 102, 116, 130, 144, 158, 172, 186, 200, 214, 228, 242, 256, 270, 284, 298, 312, 326, 340, 354, 368, 382, 396, 410, 424, 438, 450, 466, 480, 494, 508, 522, 536, 550, 564, 578, 592, 606, 620, 634, 648, 662, 676, 690, 704, 718, 730]
+survivors = 6
+random_starts = 16
+trials_per_survivor = 2
+repetitions = 1
+max_rounds_per_horizon = 1
+score_tolerance = 0.65
+require_tolerance = false
+initial_radius = 0.20
+radius_decay = 0.75
+min_separation = 0.03
+seed = 42
+checkpoint_dir = "../runs/dec2-from-best-offline/checkpoints"
+
+[scoring]
+# Both observations and predictions use trailing averages. 1 disables smoothing.
+smoothing_days = 7
+
+[[parameters]]
+name = "school"
+path = "transmission_probabilities.school"
+# config_best_offline.json has school=0.09098, so allow the seed value.
+lower = 0.05
+upper = 0.30
+
+[[parameters]]
+name = "class"
+path = "transmission_probabilities.class"
+lower = 0.14
+upper = 0.40
+
+[[metrics]]
+name = "daily_detections"
+file = "${MOCOSSIM_GT_DIR}/daily_age_total_detections.csv"
+weight = 1.0
+
+[[metrics]]
+name = "daily_deaths"
+file = "${MOCOSSIM_GT_DIR}/daily_age_total_deaths.csv"
+weight = 1.0
+
+# Only the entry containing the current horizon is fitted in each vector.
+# Earlier entries stay attached to each survivor; future entries retain baseline values.
+[[temporal_parameters]]
+path = "infection_modulation"
+lower = 0.05
+upper = 1.00
+
+[[temporal_parameters]]
+path = "mild_detection_modulation"
+lower = 0.05
+upper = 1.00
+
+[[temporal_parameters]]
+path = "tracing_modulation"
+lower = 0.05
+upper = 1.00
