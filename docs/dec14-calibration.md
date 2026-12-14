@@ -285,6 +285,54 @@ first seed, with little change in the data score. The recent dark figure
 mixes ascertainment, infection-to-detection lag and changing incidence.
 The change in that ratio alone gives little evidence about fit quality.
 
+## Proposed cumulative checkpoints and adaptive tolerance
+
+At each fit horizon, record the signed cumulative count error for cases and
+deaths separately. At selected checkpoints, also score the change in each
+cumulative error since the previous checkpoint and over the latest two
+nonoverlapping 14-day blocks. Compute those differences within each current
+replicate, using the same observed days for simulation and GT. Archived
+checkpoint winners use different configurations and seeds, and the launcher
+can rewrite the detection prefix when the horizon extends.
+
+| Dec3 checkpoint | Selected score | Cumulative case error | Latest 14-day case error | Latest 14-day death error |
+|---|---:|---:|---:|---:|
+| 144 | 0.394 | +6,810 | +3,904 | +276 |
+| 158 | 0.381 | −9,785 | +1,753 | +436 |
+| 242 | 0.514 | −10,838 | +15,891 | +349 |
+
+At day 158, each of the 16 completed candidates exported at least 256
+excess deaths in the latest 14 days, against 402 observed deaths. A later
+excess can cancel an early deficit in the cumulative count while worsening
+the fit around a turning point. Use a separate limit for each target's new
+bias as well as a limit on the carried cumulative error. Rank comparable
+candidates by the size of their normalized phase errors. Recheck earlier
+accepted anchor limits whenever a candidate refits those periods.
+[Dec3 checkpoints](https://github.com/marcinb-pwr/dec3/tree/8323f1bfa9852e0ed8eedf0331047dd75cd2fe6a/checkpoints)
+
+For Dec14, start with days 120, 150, 210, 240 and 298 as cumulative
+checkpoints. They cover the first peak and decline, the second wave's rise
+and turning point, and the later low-incidence period. Use the existing
+0.40 score as the nominal target. Estimate count-error allowances per
+target and window from repeat runs and observation uncertainty, with
+absolute count floors and limits fixed before screening candidates.
+
+- Confirm a stage when the nominal score and count-error limits pass.
+- Advance provisionally for one short checkpoint after a modest miss if
+  the carried error is within its limit and new bias is small or receding
+  across seeds. Retain the last confirmed checkpoint for a retry.
+- Refit the preceding intervals if a count-error limit is breached or
+  large same-sign bias persists across blocks. Track launcher failures
+  separately and retry the failed work on the same seeds.
+
+The simulated infection-to-detection ratio fell from 3.71 in days 89–112
+to 2.94 in days 113–140 within the day-144 replay. Ascertainment depends on
+the infection-to-detection lag during a decline. Compare detections from the
+same infection cohort after follow-up, and constrain latent infection totals
+using independent serology or age-specific admissions and severity data.
+Evaluate the adaptive rule against longer, episode-based exports and fresh
+seeds before using it as a fit gate.
+
 ## Run and validate
 
 Use the [bundled Saxony setup](../README.md#set-up-the-bundled-saxony-profiles),
