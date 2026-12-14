@@ -735,7 +735,7 @@ function _evaluate_candidates_slurm(evaluator, proposals, horizon, seeds, execut
     command = _slurm_command(slurm.submit_command, submit_args...)
     raw_jobid = strip(read(command, String))
     isempty(raw_jobid) && error("sbatch returned an empty job ID")
-    jobid = first(split(raw_jobid, ';'))
+    jobid = String(first(split(raw_jobid, ';'; limit=2)))
     evaluator.active_slurm_jobs[jobid] = slurm
 
     seen = falses(length(tasks))
@@ -768,6 +768,7 @@ function _evaluate_candidates_slurm(evaluator, proposals, horizon, seeds, execut
     end
 
     try
+        execution.progress && println(stderr, "day=$horizon round=$round/$max_rounds slurm_jobid=$jobid")
         deadline = time() + slurm.wait_timeout_seconds
         while !all(seen)
             collect_ready!()
