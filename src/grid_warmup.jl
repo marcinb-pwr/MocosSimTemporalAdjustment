@@ -247,9 +247,7 @@ function grid_warmup(profile::AbstractString; check::Bool=false,
     output = mktempdir(mkpath(config.output_dir); prefix="day_$(horizon)_seed_$(seed)_", cleanup=false)
     launcher_settings = (; (key => (key == :output_dir ? joinpath(output, "evaluations") :
                                      getfield(config, key)) for key in fieldnames(LauncherConfig))...)
-    launcher = LauncherEvaluator(LauncherConfig(; launcher_settings...), evaluator.base, evaluator.parameter_paths,
-                                 evaluator.integer_parameters, evaluator.targets, evaluator.smoothing_days,
-                                 IdDict{Task,Any}())
+    launcher = _with_launcher_config(evaluator, LauncherConfig(; launcher_settings...))
     grid = _GridEvaluator(launcher, observed, Dict{Dict{Symbol,Float64},NamedTuple}())
     decode = point -> [_grid_value(b, x) for (b, x) in zip(baseline, point)]
     allowed = point -> all(p.lower <= x <= p.upper for (p, x) in zip(parameters, decode(point)))

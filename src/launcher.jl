@@ -45,6 +45,26 @@ struct MetricTarget
     scale::Union{Nothing,Float64}
 end
 
+"""Optional recent-window RMSE and signed-bias scoring for daily metrics."""
+struct ScoringOptions
+    recent_days::Int
+    recent_weight::Float64
+    bias_weight::Float64
+    recent_scale_floor_fraction::Float64
+    function ScoringOptions(; recent_days::Int=0, recent_weight::Real=0,
+                            bias_weight::Real=0, recent_scale_floor_fraction::Real=0.25)
+        recent_days >= 0 || throw(ArgumentError("scoring.recent_days must be nonnegative"))
+        0 <= recent_weight <= 1 || throw(ArgumentError("scoring.recent_weight must be in [0, 1]"))
+        isfinite(bias_weight) && bias_weight >= 0 ||
+            throw(ArgumentError("scoring.bias_weight must be finite and nonnegative"))
+        0 <= recent_scale_floor_fraction <= 1 ||
+            throw(ArgumentError("scoring.recent_scale_floor_fraction must be in [0, 1]"))
+        recent_days > 0 || (recent_weight == 0 && bias_weight == 0) ||
+            throw(ArgumentError("recent-window weights require a positive scoring.recent_days"))
+        new(recent_days, Float64(recent_weight), Float64(bias_weight), Float64(recent_scale_floor_fraction))
+    end
+end
+
 function MetricTarget(name::AbstractString, observed::AbstractVector;
                       weight::Real=1, scale::Union{Nothing,Real}=nothing)
     !isempty(name) || throw(ArgumentError("metric name must not be empty"))
@@ -167,13 +187,14 @@ struct LauncherEvaluator
     integer_parameters::Set{Symbol}
     targets::Vector{MetricTarget}
     smoothing_days::Int
+    scoring::ScoringOptions
     active_processes::IdDict{Task,Any}
     active_slurm_jobs::Dict{String,SlurmOptions}
 end
 
 function LauncherEvaluator(config::LauncherConfig, parameter_paths::AbstractDict,
                            targets::Vector{MetricTarget}; smoothing_days::Int=7,
-                           integer_parameters=Symbol[])
+                           scoring::ScoringOptions=ScoringOptions(), integer_parameters=Symbol[])
     smoothing_days > 0 || throw(ArgumentError("smoothing_days must be positive"))
     !isempty(targets) && allunique(t.name for t in targets) ||
         throw(ArgumentError("provide at least one target, with unique metric names"))
@@ -201,9 +222,18 @@ function LauncherEvaluator(config::LauncherConfig, parameter_paths::AbstractDict
     end
     integers = Set(Symbol.(integer_parameters))
     issubset(integers, Set(keys(paths))) || throw(ArgumentError("unknown integer parameter"))
-    LauncherEvaluator(config, base, paths, integers, targets, smoothing_days,
+    LauncherEvaluator(config, base, paths, integers, targets, smoothing_days, scoring,
                       IdDict{Task,Any}(), Dict{String,SlurmOptions}())
 end
+
+function _with_launcher_config(evaluator::LauncherEvaluator, config::LauncherConfig)
+    LauncherEvaluator(config, evaluator.base, evaluator.parameter_paths, evaluator.integer_parameters,
+                      evaluator.targets, evaluator.smoothing_days, evaluator.scoring,
+                      IdDict{Task,Any}(), Dict{String,SlurmOptions}())
+end
+
+_checkpoint_scoring(evaluator::LauncherEvaluator) =
+    (; smoothing_days=evaluator.smoothing_days, recent=evaluator.scoring)
 
 function _cancel_evaluations(evaluator::LauncherEvaluator)
     for process in values(evaluator.active_processes)
@@ -250,7 +280,7 @@ function _smooth_at(values, day, window)
     mean(bucket)
 end
 
-function _reported_dark_figure(file, ids, horizon)
+function _reported_dark_figure(file, ids, horizon; start_day=1, check_band=true)
     totals = Float64[]
     for metric in ("daily_infections", "daily_detections")
         total = 0.0
@@ -260,10 +290,10 @@ function _reported_dark_figure(file, ids, horizon)
             series = group[metric]
             series isa AbstractVector && length(series) >= horizon ||
                 return (; ratio=nothing, status="invalid_series", metric)
-            prefix = view(series, 1:horizon)
-            all(x -> x isa Real && isfinite(x) && x >= 0, prefix) ||
+            window = view(series, start_day:horizon)
+            all(x -> x isa Real && isfinite(x) && x >= 0, window) ||
                 return (; ratio=nothing, status="invalid_series", metric)
-            total += sum(Float64, prefix)
+            total += sum(Float64, window)
         end
         isfinite(total) || return (; ratio=nothing, status="invalid_series", metric)
         push!(totals, total)
@@ -272,18 +302,19 @@ function _reported_dark_figure(file, ids, horizon)
     detections == 0 && return (; ratio=nothing, status="zero_detections", infections, detections)
     ratio = infections / detections
     isfinite(ratio) || return (; ratio=nothing, status="invalid_ratio", infections, detections)
-    status = 2.5 <= ratio <= 4.0 ? "within_target" : "outside_target"
+    status = check_band ? (2.5 <= ratio <= 4.0 ? "within_target" : "outside_target") : "available"
     (; ratio, status, infections, detections)
 end
 
-"""Weighted normalized RMSE, averaged over trajectories. No zero-padding of short output."""
+"""Score the observed prefix and an optional recent window, averaged over trajectories."""
 function score_daily(path::AbstractString, targets::Vector{MetricTarget}, horizon::Int;
                      smoothing_days::Int=7, expected_trajectories::Int=1,
-                     report_dark_figure::Bool=false)
+                     report_dark_figure::Bool=false, scoring::ScoringOptions=ScoringOptions())
     horizon > 0 && smoothing_days > 0 && expected_trajectories > 0 ||
         throw(ArgumentError("horizon, smoothing_days and expected_trajectories must be positive"))
     isempty(targets) && throw(ArgumentError("at least one metric is required"))
     components = Dict{String,Any}()
+    recent_start = max(1, horizon - scoring.recent_days + 1)
     dark_figure = jldopen(path, "r") do file
         ids = sort!(filter(k -> tryparse(Int, k) !== nothing, collect(keys(file))); by=x -> parse(Int, x))
         ids == string.(1:expected_trajectories) || error("missing or unexpected trajectory groups")
@@ -298,8 +329,22 @@ function score_daily(path::AbstractString, targets::Vector{MetricTarget}, horizo
                 push!(observed, value)
             end
             isempty(days) && error("no usable observations for $(target.name) through day $horizon")
-            scale = target.scale === nothing ? max(mean(abs.(observed)), 1.0) : target.scale
+            scale = something(target.scale, max(mean(observed), 1.0))
             losses = Float64[]
+            prefix_losses = Float64[]
+            biases = Float64[]
+            count_errors = Float64[]
+            recent_losses = Float64[]
+            recent_biases = Float64[]
+            recent_count_errors = Float64[]
+            has_recent = scoring.recent_days > 0
+            recent = searchsortedfirst(days, recent_start):length(days)
+            recent_scale = scale
+            if has_recent
+                isempty(recent) && error("no usable recent observations for $(target.name) on days $recent_start:$horizon")
+                recent_scale = something(target.scale,
+                    max(mean(view(observed, recent)), scoring.recent_scale_floor_fraction * scale, 1.0))
+            end
             for id in ids
                 group = file[id]
                 haskey(group, target.name) || error("trajectory $id lacks $(target.name)")
@@ -308,24 +353,57 @@ function score_daily(path::AbstractString, targets::Vector{MetricTarget}, horizo
                 predicted = Float64.(raw[1:horizon])
                 all(x -> isfinite(x) && x >= 0, predicted) || error("invalid $(target.name) trajectory $id")
                 residuals = [_smooth_at(predicted, day, smoothing_days) - observed[i] for (i, day) in enumerate(days)]
-                push!(losses, sqrt(mean(abs2, residuals)) / scale)
+                count_residuals = [predicted[day] - Float64(target.observed[day]) for day in days]
+                prefix_loss = sqrt(mean(abs2, residuals)) / scale
+                push!(prefix_losses, prefix_loss)
+                push!(biases, mean(residuals))
+                push!(count_errors, sum(count_residuals))
+                loss = prefix_loss
+                if has_recent
+                    recent_residuals = view(residuals, recent)
+                    recent_loss = sqrt(mean(abs2, recent_residuals)) / recent_scale
+                    recent_bias = mean(recent_residuals)
+                    push!(recent_losses, recent_loss)
+                    push!(recent_biases, recent_bias)
+                    push!(recent_count_errors, sum(view(count_residuals, recent)))
+                    loss = (1 - scoring.recent_weight) * prefix_loss +
+                           scoring.recent_weight * recent_loss +
+                           scoring.bias_weight * abs(recent_bias) / recent_scale
+                end
+                push!(losses, loss)
             end
-            components[target.name] = Dict("score" => mean(losses), "scale" => scale,
-                                          "weight" => target.weight, "days" => days,
-                                          "trajectory_scores" => losses)
+            component = Dict{String,Any}("score" => mean(losses), "prefix_score" => mean(prefix_losses),
+                "scale" => scale, "weight" => target.weight, "days" => days, "trajectory_scores" => losses,
+                "signed_mean_error" => mean(biases), "normalized_signed_bias" => mean(biases) / scale,
+                "cumulative_count_error" => mean(count_errors))
+            if has_recent
+                component["recent"] = Dict("days" => days[recent], "scale" => recent_scale,
+                    "score" => mean(recent_losses), "signed_mean_error" => mean(recent_biases),
+                    "normalized_signed_bias" => mean(recent_biases) / recent_scale,
+                    "mean_absolute_normalized_bias" => mean(abs, recent_biases) / recent_scale,
+                    "cumulative_count_error" => mean(recent_count_errors))
+            end
+            components[target.name] = component
         end
         if report_dark_figure
             try
-                _reported_dark_figure(file, ids, horizon)
+                prefix = _reported_dark_figure(file, ids, horizon)
+                if scoring.recent_days > 0
+                    recent = _reported_dark_figure(file, ids, horizon; start_day=recent_start, check_band=false)
+                    merge(prefix, (; recent=merge(recent, (; start_day=recent_start, end_day=horizon))))
+                else
+                    prefix
+                end
             catch err
                 err isa InterruptException && rethrow()
                 (; ratio=nothing, status="unreadable_series", error=sprint(showerror, err))
             end
         end
     end
-    score = sum(target.weight * components[target.name]["score"] for target in targets) /
-            sum(target.weight for target in targets)
-    report_dark_figure ? (; score, components, dark_figure) : (; score, components)
+    total_weight = sum(target.weight for target in targets)
+    score = sum(target.weight * components[target.name]["score"] for target in targets) / total_weight
+    prefix_score = sum(target.weight * components[target.name]["prefix_score"] for target in targets) / total_weight
+    report_dark_figure ? (; score, components, dark_figure, prefix_score) : (; score, components, prefix_score)
 end
 
 function _write_json(path, value)
@@ -338,16 +416,17 @@ end
 function _evaluation_failure_hint(evaluator::LauncherEvaluator, horizon)
     root = evaluator.config.output_dir
     isdir(root) || return "\nLauncher output directory: $root"
-    reports = filter(path -> isdir(path) && isfile(joinpath(path, "evaluation.json")),
-                     readdir(root; join=true))
-    sort!(reports; by=path -> mtime(joinpath(path, "evaluation.json")), rev=true)
-    for directory in reports
-        report = try JSON.parsefile(joinpath(directory, "evaluation.json")) catch; continue end
+    reports = [joinpath(directory, "evaluation.json") for (directory, _, files) in walkdir(root)
+               if "evaluation.json" in files]
+    sort!(reports; by=mtime, rev=true)
+    for path in reports
+        report = try JSON.parsefile(path) catch; continue end
         get(report, "horizon", nothing) == horizon || continue
         get(report, "status", "") == "failed" || continue
+        directory = dirname(path)
         detail = get(report, "error", "unknown launcher failure")
         lines = String["", "Launcher failure: $detail",
-            "Report: $(joinpath(directory, "evaluation.json"))",
+            "Report: $path",
             "Stderr: $(joinpath(directory, "stderr.log"))"]
         log = joinpath(directory, "stderr.log")
         if isfile(log)
@@ -392,6 +471,7 @@ function _run_launcher(read_output, evaluator::LauncherEvaluator, values, horizo
         "fitted_parameters" => Dict(String(k) => v for (k,v) in values),
         "working_directory" => config.project_dir, "timeout_seconds" => config.timeout_seconds,
         "timed_out" => false, "exit_code" => nothing)
+    started = time_ns()
     score = Inf
     try
         open(joinpath(directory, "stdout.log"), "w") do stdout_io
@@ -406,6 +486,7 @@ function _run_launcher(read_output, evaluator::LauncherEvaluator, values, horizo
                     end
                     wait(process)
                     report["exit_code"] = process.exitcode
+                    report["termination_signal"] = process.termsignal
                     report["timed_out"] && error("launcher timed out")
                     success(process) || error("launcher exited with code $(process.exitcode)")
                 finally
@@ -436,6 +517,7 @@ function _run_launcher(read_output, evaluator::LauncherEvaluator, values, horizo
         err isa InterruptException && rethrow()
         report["error"] = sprint(showerror, err)
     finally
+        report["elapsed_seconds"] = (time_ns() - started) / 1e9
         _write_json(joinpath(directory, "evaluation.json"), report)
     end
     score
@@ -451,9 +533,14 @@ function _score_launcher_output(evaluator::LauncherEvaluator, report, daily_path
     result = score_daily(daily_path, evaluator.targets, horizon;
         smoothing_days=evaluator.smoothing_days,
         expected_trajectories=evaluator.config.num_trajectories,
-        report_dark_figure=true)
+        report_dark_figure=true, scoring=evaluator.scoring)
     report["metrics"] = result.components
-    report["dark_figure"] = Dict(String(key) => value for (key, value) in pairs(result.dark_figure))
+    report["prefix_score"] = result.prefix_score
+    dark_figure = Dict{String,Any}(String(key) => value for (key, value) in pairs(result.dark_figure))
+    if haskey(dark_figure, "recent")
+        dark_figure["recent"] = Dict(String(key) => value for (key, value) in pairs(dark_figure["recent"]))
+    end
+    report["dark_figure"] = dark_figure
     result.score
 end
 
@@ -470,6 +557,7 @@ function _read_slurm_worker_status(directory::AbstractString)
             return Dict{String,Any}("status" => "failed", "error" => "invalid worker status artifact")
         status
     catch err
+        err isa InterruptException && rethrow()
         Dict{String,Any}("status" => "failed",
             "error" => "cannot read worker status: $(sprint(showerror, err))")
     end
@@ -488,6 +576,8 @@ function _score_slurm_run(evaluator::LauncherEvaluator, directory::AbstractStrin
         "timeout_seconds" => evaluator.config.timeout_seconds,
         "timed_out" => get(status, "timed_out", false),
         "exit_code" => get(status, "exit_code", nothing),
+        "termination_signal" => get(status, "termination_signal", nothing),
+        "elapsed_seconds" => get(status, "elapsed_seconds", nothing),
         "command" => get(status, "command", String[]),
         "stdout" => joinpath(directory, "stdout.log"),
         "stderr" => joinpath(directory, "stderr.log"))
@@ -510,8 +600,16 @@ function _score_slurm_run(evaluator::LauncherEvaluator, directory::AbstractStrin
 end
 
 function _slurm_array_active(options::SlurmOptions, jobid::String)
-    output = read(_slurm_command(options.queue_command, "-h", "-j", jobid, "-o", "%i"), String)
-    !isempty(strip(output))
+    command = _slurm_command(options.queue_command, "-h", "-j", jobid, "-o", "%i")
+    output = IOBuffer()
+    errors = IOBuffer()
+    process = run(pipeline(ignorestatus(command); stdout=output, stderr=errors))
+    if !success(process)
+        detail = strip(String(take!(errors)))
+        occursin("Invalid job id specified", detail) && return false
+        error("squeue failed for Slurm array $jobid: $detail")
+    end
+    !isempty(strip(String(take!(output))))
 end
 
 function _evaluate_candidates_slurm(evaluator, proposals, horizon, seeds, execution::ExecutionOptions;
@@ -524,12 +622,18 @@ function _evaluate_candidates_slurm(evaluator, proposals, horizon, seeds, execut
 
     config = evaluator.config
     slurm = execution.slurm
+    slurm.cpus_per_task >= config.threads ||
+        throw(ArgumentError("Slurm cpus_per_task must cover the launcher threads"))
     run_root = mktempdir(mkpath(config.output_dir);
-        prefix="slurm_day_$(horizon)_round_$(round)_")
+        prefix="slurm_day_$(horizon)_round_$(round)_", cleanup=false)
     logs_dir = mkpath(joinpath(run_root, "slurm_logs"))
     list_file = joinpath(run_root, "candidate_list.txt")
-    worker_script = joinpath(dirname(@__DIR__), "scripts", "slurm_candidate_worker.sh")
-    isfile(worker_script) || throw(ArgumentError("Slurm worker script is missing: $worker_script"))
+    controller_project = dirname(@__DIR__)
+    worker_script = joinpath(controller_project, "scripts", "slurm_candidate_worker.sh")
+    worker_source = joinpath(controller_project, "scripts", "slurm_candidate_worker.jl")
+    for path in (worker_script, worker_source)
+        isfile(path) || throw(ArgumentError("Slurm worker file is missing: $path"))
+    end
 
     tasks = Tuple{Int,Int,Int,String}[]
     scores = [fill(Inf, length(seeds)) for _ in proposals]
@@ -581,7 +685,7 @@ function _evaluate_candidates_slurm(evaluator, proposals, horizon, seeds, execut
         "--mem=$(slurm.memory)", "--time=$(slurm.time_limit)", "--array=$array",
         "--export=ALL", "--chdir=$(config.project_dir)",
         "--output=$output_log", "--error=$error_log",
-        worker_script, config.julia_bin, list_file, config.julia_bin,
+        worker_script, config.julia_bin, controller_project, worker_source, list_file, config.julia_bin,
         config.project_dir, config.advanced_cli, string(config.timeout_seconds),
         string(config.threads), string(config.compiled_modules), string(config.write_summary)])
     command = _slurm_command(slurm.submit_command, submit_args...)

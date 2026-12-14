@@ -42,6 +42,7 @@ end
 
 function _bayesian_encoder(parameters, active, temporal, horizon)
     past_names = Set(_temporal_name(t, i) for t in temporal for i in 1:(_temporal_index(t, horizon) - 1))
+    setdiff!(past_names, (p.name for p in active))
     past = [p for p in parameters if p.name in past_names]
     # Keep a long frozen history from dominating distances between active coordinates.
     history_weight = sqrt(length(active) / max(length(active), length(past)))

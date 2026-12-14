@@ -32,7 +32,7 @@ function load_fit_config(path::AbstractString)
     search = copy(get(raw, "search", Dict{String,Any}()))
     _reject_unknown(search, vcat(collect(String.(fieldnames(SearchOptions))),
         ["start_day", "step_days", "end_day", "min_successful_replicates",
-         "optimizer", "bayesian_batch_size"]), "search")
+         "optimizer", "bayesian_batch_size", "include_base_candidate", "refit_previous_intervals"]), "search")
     if haskey(search, "horizons")
         any(haskey(search, k) for k in ("start_day", "step_days", "end_day")) &&
             throw(ArgumentError("use horizons OR start_day/step_days/end_day"))
@@ -48,6 +48,11 @@ function load_fit_config(path::AbstractString)
         throw(ArgumentError("search.optimizer must be a string"))
     optimizer = optimizer === nothing ? nothing : Symbol(optimizer)
     bayesian_batch_size = pop!(search, "bayesian_batch_size", nothing)
+    include_base_candidate = pop!(search, "include_base_candidate", false)
+    include_base_candidate isa Bool || throw(ArgumentError("search.include_base_candidate must be a boolean"))
+    refit_previous_intervals = pop!(search, "refit_previous_intervals", 0)
+    refit_previous_intervals isa Int && refit_previous_intervals >= 0 ||
+        throw(ArgumentError("search.refit_previous_intervals must be a nonnegative integer"))
     _validate_search_optimizer(optimizer, bayesian_batch_size)
     options = SearchOptions(; (Symbol(k) => v for (k,v) in search)...)
     if min_successful_replicates !== nothing
@@ -113,26 +118,43 @@ function load_fit_config(path::AbstractString)
     isempty(temporal) && (temporal_controls.max_step !== nothing ||
         temporal_controls.smoothness_weight>0 || temporal_controls.reversal_weight>0) &&
         throw(ArgumentError("temporal constraints require [[temporal_parameters]] entries"))
+    refit_previous_intervals == 0 || !isempty(temporal) ||
+        throw(ArgumentError("search.refit_previous_intervals requires [[temporal_parameters]] entries"))
     targets = MetricTarget[]
     for item in raw["metrics"]
         _reject_unknown(item, ["name", "file", "weight", "scale"], "metric")
         push!(targets, MetricTarget(item["name"], load_observations(_config_path(base, item["file"]));
                                    weight=get(item, "weight", 1), scale=get(item, "scale", nothing)))
     end
-    scoring = get(raw, "scoring", Dict{String,Any}())
-    _reject_unknown(scoring, ["smoothing_days"], "scoring")
+    scoring = copy(get(raw, "scoring", Dict{String,Any}()))
+    _reject_unknown(scoring, (:smoothing_days, fieldnames(ScoringOptions)...), "scoring")
+    smoothing_days = pop!(scoring, "smoothing_days", 7)
+    scoring_options = ScoringOptions(; (Symbol(k) => v for (k,v) in scoring)...)
     evaluator = LauncherEvaluator(config, paths, targets;
-        smoothing_days=get(scoring, "smoothing_days", 7), integer_parameters=integers)
-    # Detect an unusable first horizon without paying for a simulation.
-    for target in targets
+        smoothing_days, scoring=scoring_options, integer_parameters=integers)
+    initial = Dict{Symbol,Float64}[]
+    if include_base_candidate
+        base = Dict(p.name => Float64(_get_path(evaluator.base, paths[p.name])) for p in parameters)
+        for p in parameters
+            p.lower <= base[p.name] <= p.upper ||
+                throw(ArgumentError("base value for $(p.name) is outside the configured bounds"))
+        end
+        push!(initial, base)
+    end
+    # Detect unusable observation windows before launching any candidates.
+    recent_days = scoring_options.recent_days
+    horizons_to_check = recent_days == 0 ? options.horizons[1:1] : options.horizons
+    for target in targets, horizon in horizons_to_check
+        start = recent_days == 0 ? 1 : max(1, horizon - recent_days + 1)
         any(!ismissing(_smooth_at(target.observed, day, evaluator.smoothing_days))
-            for day in 1:min(first(options.horizons), length(target.observed))) ||
-            throw(ArgumentError("$(target.name) has no usable observations at the first horizon"))
+            for day in start:min(horizon, length(target.observed))) ||
+            throw(ArgumentError("$(target.name) has no usable observations for the scoring window at day $horizon"))
     end
     (evaluator=evaluator, parameters=parameters, options=options, execution=execution,
      min_successful_replicates=min_successful_replicates,
      optimizer=optimizer, bayesian_batch_size=bayesian_batch_size,
-     temporal=temporal,temporal_controls=temporal_controls)
+     temporal=temporal, temporal_controls=temporal_controls, initial=initial,
+     refit_previous_intervals=refit_previous_intervals)
 end
 
 """Fit a launcher TOML profile and export the best full-horizon JSON configuration."""
@@ -148,16 +170,20 @@ function fit_launcher(path::AbstractString; resume_from::Union{Nothing,AbstractS
             join(string.(getfield.(fit.temporal, :name)), ", "))
         isempty(fit.temporal) || println(stderr,"Temporal constraints: ",fit.temporal_controls)
         isempty(fit.temporal) || println(stderr,"Temporal interval policy: ",TEMPORAL_INTERVAL_POLICY)
+        println(stderr, "Earlier intervals refitted per modulation: ", fit.refit_previous_intervals)
+        println(stderr, "Recent scoring days: ", fit.evaluator.scoring.recent_days)
     end
     minimum_successes = fit.min_successful_replicates
     if resume_from === nothing
         minimum_successes = something(minimum_successes, fit.options.repetitions)
     end
+    initial = resume_from === nothing && warm_start_from === nothing ? fit.initial : Dict{Symbol,Float64}[]
     finalists = temporal_search(fit.evaluator, fit.parameters; options=fit.options,
-                               resume_from=resume_from, warm_start_from=warm_start_from,
+                               initial, resume_from=resume_from, warm_start_from=warm_start_from,
                                temporal=fit.temporal,temporal_controls=fit.temporal_controls,
                                execution=fit.execution, min_successful_replicates=minimum_successes,
-                               optimizer=fit.optimizer, bayesian_batch_size=fit.bayesian_batch_size)
+                               optimizer=fit.optimizer, bayesian_batch_size=fit.bayesian_batch_size,
+                               refit_previous_intervals=fit.refit_previous_intervals)
     isempty(finalists) && error("No candidate met the minimum successful replicate count. " *
                                "See checkpoints in $(fit.options.checkpoint_dir).")
     best = first(finalists)
@@ -169,7 +195,7 @@ function fit_launcher(path::AbstractString; resume_from::Union{Nothing,AbstractS
     # Resuming a completed fit returns its saved survivors without writing a new checkpoint.
     checkpoint = resumed !== nothing && resumed.stage == length(fit.options.horizons) ?
         resumed : load_checkpoint(stage_path)
-    best_config_seed = checkpoint.replicate_seeds[findfirst(isfinite, best.replicate_scores)]
+    best_config_seed = checkpoint.replicate_seeds[_representative_replicate(best)]
     candidate = render_candidate(fit.evaluator, best.values, best.horizon, best_config_seed)
     mkpath(fit.evaluator.config.output_dir)
     _write_json(joinpath(fit.evaluator.config.output_dir, "best_config.json"), candidate)

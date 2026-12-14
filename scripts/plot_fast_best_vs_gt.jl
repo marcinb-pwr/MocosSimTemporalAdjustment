@@ -1,5 +1,6 @@
 using JLD2
 using JSON
+import MocosSimTemporalAdjustment as MTA
 using Dates
 using Printf
 using Statistics
@@ -60,7 +61,7 @@ function temporal_penalty(candidate, horizon, profile)
         params = modulation["params"]
         times = Float64.(params["interval_times"])
         values = Float64.(params["interval_values"])
-        index = searchsortedlast(times, horizon) + 1
+        index = searchsortedfirst(times, horizon)
         differences = diff(values[1:index])
         jump = isempty(differences) ? 0.0 : mean(abs.(differences))
         if length(differences) >= 2
@@ -80,12 +81,18 @@ function temporal_penalty(candidate, horizon, profile)
 end
 
 function candidate_scores(run_dir, horizon, profile)
-    prefix = "day_$(horizon)_seed_"
+    directories = String[]
+    for path in readdir(run_dir; join=true)
+        name = basename(path)
+        isdir(path) || continue
+        if startswith(name, "day_$(horizon)_seed_")
+            push!(directories, path)
+        elseif startswith(name, "slurm_day_$(horizon)_round_")
+            append!(directories, filter(isdir, readdir(path; join=true)))
+        end
+    end
     results = NamedTuple[]
-    for name in readdir(run_dir)
-        startswith(name, prefix) || continue
-        directory = joinpath(run_dir, name)
-        isdir(directory) || continue
+    for directory in directories
         report_path = joinpath(directory, "evaluation.json")
         config_path = joinpath(directory, "config_candidate.json")
         output_path = joinpath(directory, "output_daily.jld2")
@@ -96,9 +103,11 @@ function candidate_scores(run_dir, horizon, profile)
         candidate = JSON.parsefile(config_path)
         penalty = temporal_penalty(candidate, horizon, profile)
         push!(results, (
-            run=name,
+            run=relpath(directory, run_dir),
             directory=directory,
             output=output_path,
+            parameters=Dict(Symbol(key) => Float64(value) for (key, value) in report["fitted_parameters"]),
+            seed=Int(report["seed"]),
             completed_at=stat(report_path).mtime,
             objective=data_score + penalty,
             data_score=data_score,
@@ -111,19 +120,36 @@ function candidate_scores(run_dir, horizon, profile)
     results
 end
 
-function best_run(results, horizon)
+function best_run(results, horizon, checkpoint)
     with_output = filter(result -> isfile(result.output), results)
     isempty(with_output) &&
         error("No completed day-$horizon run with output_daily.jld2")
-    sort!(with_output; by=result -> result.objective)
-    first(with_output)
+    if checkpoint === nothing
+        return first(sort!(with_output; by=result -> result.objective))
+    end
+    saved = MTA.load_checkpoint(checkpoint)
+    isempty(saved.survivors) && error("Day $horizon checkpoint has no surviving candidates")
+    candidate = first(saved.survivors)
+    successful = findall(isfinite, candidate.replicate_scores)
+    seeds = Dict(saved.replicate_seeds[i] => candidate.replicate_scores[i] for i in successful)
+    data_score = median(collect(values(seeds)))
+    matching = filter(with_output) do result
+        result.parameters == candidate.values && haskey(seeds, result.seed) &&
+            isapprox(seeds[result.seed], result.data_score; rtol=1e-10, atol=1e-12)
+    end
+    isempty(matching) && error("No daily output matches the leading checkpoint candidate at day $horizon")
+    representative = first(sort!(matching; by=result -> (abs(result.data_score - data_score), result.seed)))
+    merge(representative, (; objective=candidate.score, data_score, penalty=candidate.score - data_score))
 end
 
-function checkpoint_exists(run_dir, horizon)
+function stage_checkpoint(run_dir, horizon)
     checkpoint_dir = joinpath(run_dir, "checkpoints")
-    isdir(checkpoint_dir) || return false
-    any(name -> endswith(name, "_day_$(horizon).jls"), readdir(checkpoint_dir))
+    isdir(checkpoint_dir) || return nothing
+    files = filter(path -> endswith(path, "_day_$(horizon).jls"), readdir(checkpoint_dir; join=true))
+    isempty(files) ? nothing : only(files)
 end
+
+checkpoint_exists(run_dir, horizon) = stage_checkpoint(run_dir, horizon) !== nothing
 
 function stage_label(run_dir, horizon, count)
     suffix = checkpoint_exists(run_dir, horizon) ? "complete" : "in progress"
@@ -138,18 +164,14 @@ function objective_bounds(results)
     low, high
 end
 
-function read_ground_truth(path)
-    isfile(path) || error("Ground-truth file not found: $path")
-    lines = readlines(path)
-    length(lines) >= 2 || error("Ground-truth file has no data rows: $path")
-    values = Dict{Int,Float64}()
-    for line_number in 2:length(lines)
-        line = lines[line_number]
-        cells = split(strip(line), ',')
-        length(cells) >= 2 || error("Malformed row $line_number in $path")
-        values[parse(Int, strip(cells[1]))] = parse(Float64, strip(cells[2]))
-    end
-    values
+function read_ground_truth(profile, profile_path, gt_dir, metric)
+    targets = filter(item -> item["name"] in ("daily_$metric", "daily_age_total_$metric"), profile["metrics"])
+    length(targets) == 1 || error("Expected one total $metric target in $profile_path")
+    target = only(targets)
+    file = replace(target["file"], raw"${MOCOSSIM_GT_DIR}" => gt_dir)
+    path = MTA._config_path(dirname(profile_path), file)
+    values = MTA.load_observations(path)
+    Dict(day => value for (day, value) in enumerate(values) if !ismissing(value))
 end
 
 function read_simulation(output_path, horizon)
@@ -166,12 +188,6 @@ function read_simulation(output_path, horizon)
             error("Only $(length(daily[metric])) $metric values in $output_path, need $horizon")
     end
     daily
-end
-
-function trailing_average(values, day, window)
-    first_day = max(1, day-window+1)
-    bucket = values[first_day:day]
-    mean(bucket)
 end
 
 function csv_value(value)
@@ -217,7 +233,7 @@ function horizon_colors(horizons)
          for (index, horizon) in enumerate(sort!(collect(horizons))))
 end
 
-function draw_comparison(svg_path, gt, selected, simulations, max_horizon, title)
+function draw_comparison(svg_path, gt, selected, simulations, max_horizon, title, smoothing_days)
     horizons = sort!(collect(keys(selected)))
     width, height = 1500, 1120
     left, right, top, bottom = 100.0, 80.0, 130.0, 150.0
@@ -230,18 +246,18 @@ function draw_comparison(svg_path, gt, selected, simulations, max_horizon, title
     println(io, """<rect width="100%" height="100%" fill="white"/>""")
     println(io, """<style>text{font-family:-apple-system,BlinkMacSystemFont,Arial,sans-serif;fill:#172b4d}.title{font-size:29px;font-weight:700}.sub{font-size:16px;fill:#52627a}.axis{font-size:14px}.legend{font-size:15px}</style>""")
     println(io, """<text x="100" y="48" class="title">Best $(title) runs vs ground truth</text>""")
-    println(io, """<text x="100" y="78" class="sub">7-day trailing averages, matching fit scoring; each simulation ends at its fitted horizon</text>""")
+    println(io, """<text x="100" y="78" class="sub">$(smoothing_days)-day trailing averages using the fit profile's observations</text>""")
 
     for (panel, (label, metric, tick)) in enumerate((("Detections", "detections", 500.0), ("Deaths", "deaths", 10.0)))
         y_top = top + (panel-1) * (panel_height+gap)
         y_bottom = y_top + panel_height
-        arrays = Dict{String,Vector{Float64}}("GT" => [get(gt[metric], day, 0.0) for day in 1:max_horizon])
+        arrays = Dict{String,AbstractVector}("GT" => [get(gt[metric], day, missing) for day in 1:max_horizon])
         for horizon in horizons
             arrays["Day $horizon"] = simulations[horizon][metric][1:horizon]
         end
-        smoothed = Dict(name => [trailing_average(values, day, 7) for day in eachindex(values)]
+        smoothed = Dict(name => [MTA._smooth_at(values, day, smoothing_days) for day in eachindex(values)]
                         for (name, values) in arrays)
-        max_value = maximum(maximum(values) for values in values(smoothed))
+        max_value = maximum(v for series in values(smoothed) for v in skipmissing(series))
         y_max = max(tick, ceil(max_value/tick)*tick)
         x(day) = left + (day-1)/max(max_horizon-1, 1) * plot_width
         y(value) = y_top + (y_max-value)/y_max * panel_height
@@ -260,7 +276,15 @@ function draw_comparison(svg_path, gt, selected, simulations, max_horizon, title
         println(io, """<line x1="$left" y1="$y_bottom" x2="$(width-right)" y2="$y_bottom" stroke="#26364a"/>""")
         println(io, """<text x="$(left+plot_width/2)" y="$(y_bottom+48)" text-anchor="middle" class="axis">Day</text>""")
 
-        gt_points = [(x(day), y(value)) for (day, value) in enumerate(smoothed["GT"])]
+        gt_points = Tuple{Float64,Float64}[]
+        for (day, value) in enumerate(smoothed["GT"])
+            if ismissing(value)
+                println(io, svg_line(gt_points, "#182b49", 3.4))
+                empty!(gt_points)
+            else
+                push!(gt_points, (x(day), y(value)))
+            end
+        end
         println(io, svg_line(gt_points, "#182b49", 3.4))
         for horizon in horizons
             key = "Day $horizon"
@@ -324,7 +348,7 @@ function draw_score_evolution(path, candidates_by_horizon, run_dir, tolerance, t
     io = IOBuffer()
     svg_document(io, width, height)
     println(io, """<text x="88" y="44" class="title">$(title): score evolution</text>""")
-    println(io, """<text x="88" y="72" class="sub">Completed candidates by evaluation order; objective = data score + temporal regularization</text>""")
+    println(io, """<text x="88" y="72" class="sub">Individual simulation scores with temporal regularization</text>""")
 
     for (index, horizon) in enumerate(horizons)
         results = sort(candidates_by_horizon[horizon]; by=result -> result.completed_at)
@@ -447,16 +471,13 @@ function main(args)
 
     candidates_by_horizon = Dict(horizon => candidate_scores(run_dir, horizon, profile)
                                  for horizon in horizons)
-    selected = Dict(horizon => best_run(candidates_by_horizon[horizon], horizon)
+    selected = Dict(horizon => best_run(candidates_by_horizon[horizon], horizon, stage_checkpoint(run_dir, horizon))
                     for horizon in horizons)
     simulations = Dict(horizon => read_simulation(selected[horizon].output, horizon) for horizon in horizons)
     max_horizon = maximum(horizons)
-    gt = Dict(
-        "detections" => read_ground_truth(joinpath(gt_dir, "daily_detections.csv")),
-        "deaths" => read_ground_truth(joinpath(gt_dir, "daily_deaths.csv")),
-    )
-    all(maximum(keys(metric)) >= max_horizon for metric in values(gt)) ||
-        error("Ground-truth series do not cover day $max_horizon")
+    gt = Dict(metric => read_ground_truth(profile, profile_path, gt_dir, metric)
+              for metric in ("detections", "deaths"))
+    smoothing_days = get(get(profile, "scoring", Dict{String,Any}()), "smoothing_days", 7)
 
     suffix = join(horizons, "_")
     csv_path = joinpath(run_dir, "$(prefix)_best_$(suffix)_vs_gt_daily.csv")
@@ -468,7 +489,7 @@ function main(args)
     fitness_svg = joinpath(run_dir, "$(prefix)_fitness_by_horizon.svg")
     fitness_png = joinpath(run_dir, "$(prefix)_fitness_by_horizon.png")
     write_comparison_csv(csv_path, gt, selected, simulations, max_horizon)
-    draw_comparison(svg_path, gt, selected, simulations, max_horizon, title)
+    draw_comparison(svg_path, gt, selected, simulations, max_horizon, title, smoothing_days)
     write_score_evolution_csv(evolution_csv, candidates_by_horizon)
     tolerance = Float64(get(get(profile, "search", Dict{String,Any}()), "score_tolerance", Inf))
     draw_score_evolution(evolution_svg, candidates_by_horizon, run_dir, tolerance, title)
@@ -492,8 +513,8 @@ function main(args)
     println("CSV: ", csv_path)
     println("SVG: ", svg_path)
     isfile(png_path) && println("PNG: ", png_path)
-    println("Score evolution: ", evolution_png)
-    println("Fitness summary: ", fitness_png)
+    println("Score evolution: ", isfile(evolution_png) ? evolution_png : evolution_svg)
+    println("Fitness summary: ", isfile(fitness_png) ? fitness_png : fitness_svg)
 end
 
 main(ARGS)

@@ -18,7 +18,10 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
-worker="$1"
+worker="$(mktemp)"
+trap 'rm -f "$worker"' EXIT
+cp "$1" "$worker"
+chmod +x "$worker"
 shift
 range="${array%%\%*}"
 last="${range#*-}"
@@ -54,6 +57,7 @@ printf '90001\n'
         end
         @test length(evaluation_reports) == 4
         @test all(JSON.parsefile(path)["status"] == "completed" for path in evaluation_reports)
+        @test all(JSON.parsefile(path)["elapsed_seconds"] > 0 for path in evaluation_reports)
 
         seed["fixture_failed_seed"] = 37
         MTA._write_json(seed_path, seed)

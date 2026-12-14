@@ -45,6 +45,10 @@ julia --project=MocosSimTemporalAdjustment MocosSimTemporalAdjustment/scripts/sm
 
 ## Set up the bundled Saxony profiles
 
+The [Dec14 calibration notes](docs/dec14-calibration.md) cover the Dec2 and
+Dec3 run comparison, the day-300 fit profile, paired sensitivity screening,
+seed validation and Slurm.
+
 From the optimizer repository root, use Julia 1.7.0 and Git LFS. Create a
 dedicated launcher checkout so the model pin applies to its own Julia project.
 
@@ -56,9 +60,9 @@ git clone --branch mbodych/class_and_school --no-checkout \
 git -C ../MocosSimLauncher-saxony switch --detach 4c0149d0f3a5037acd51a4c9f08e510e4414e920
 julia --project=../MocosSimLauncher-saxony -e '
 using Pkg
-Pkg.instantiate()
 Pkg.add(PackageSpec(url="https://github.com/marcinb-pwr/MocosSim",
     rev="ad945c004763f544da4f80d7ea433625147c29d6"); preserve=Pkg.PRESERVE_ALL)
+Pkg.instantiate()
 using MocosSimLauncher
 '
 julia --project=. -e 'using Pkg; Pkg.instantiate()'
@@ -143,6 +147,8 @@ All of these settings go in `[search]`:
 | `step_days` | Number of days added at each stage | `14` |
 | `end_day` | Last fitting day; always included | `84` |
 | `horizons` | Explicit alternative to the three day settings | `[14, 21, 35, 49, 63, 77, 84]` |
+| `include_base_candidate` | Evaluate the seed JSON's fitted values at the first stage | `true` |
+| `refit_previous_intervals` | Number of preceding temporal intervals to fit jointly with the active interval | `1` |
 | `score_tolerance` | Acceptable combined normalized error at each stage; omit to disable | `0.20` |
 | `require_tolerance` | Stop after saving a checkpoint if the stage misses the tolerance | `true` |
 | `max_rounds_per_horizon` | Maximum refinement rounds at each stage | `5` |
@@ -171,7 +177,8 @@ round per horizon, no score threshold, and one repetition.
 The radius is a parameter step, **not a fit tolerance**. For linear bounds
 `[0.05, 0.30]`, radius `0.20` gives a mutation standard deviation of `0.05` in
 that parameter before boundary clipping. `scale = "log"` uses log-space bounds.
-The radius decays once per stage, with a floor of `1e-4`.
+The radius decays once per stage, with a floor of `1e-4`. Set `radius_decay = 1.0`
+for a constant search radius.
 
 Each later round evaluates up to `survivors * (1 + trials_per_survivor) +
 max(1, random_starts ÷ 4)` proposals, times `repetitions`. Start small when
@@ -284,8 +291,9 @@ configured path. Instantiate both Julia project environments once before
 submission; array tasks must not mutate a shared package depot. `sbatch`,
 `squeue`, and `scancel` must be available to the controller. Slurm arrays and
 outputs are isolated under a unique subdirectory of the configured
-`launcher.output_dir`; worker statuses are written atomically so the controller
-can detect failed or interrupted tasks.
+`launcher.output_dir`. Worker statuses are written atomically so the controller
+can detect failed or interrupted tasks. Candidate logs and reports persist after
+the controller exits.
 
 Execution settings are separate from the serialized `SearchOptions`: existing
 stage checkpoints remain readable, and the worker count may change on resume.
@@ -410,9 +418,10 @@ with the current seed JSON's baseline; earlier intervals were not retrospectivel
 fitted. Old scores are not reused for subsequent stages. Scalar names and scales
 must match; scalar bounds may change, and inherited scalar values are clipped
 to the new bounds before evaluation (the clipping count is printed). Search
-settings must match except output paths, repetition count, score tolerance and an optional extension of the
-unfinished horizon schedule. The completed
-horizon prefix must match. Use separate output/checkpoint directories to retain
+settings must match for the retained search structure. A warm start can change
+the repetition count, score tolerance, proposal and round budgets, radius
+settings, output paths and remaining horizon schedule. The completed horizon
+prefix must match. Use separate output/checkpoint directories to retain
 the previous experiment. Changing the baseline also makes this a new experiment.
 
 For later continuations of that temporal experiment, use `--resume`, not
@@ -456,6 +465,9 @@ successive rounds cannot drift beyond it. For entry 1, which has no preceding
 interval, the seed entry is the anchor. Random proposals sample inside the band;
 mutations and inherited active entries are clipped to it. Earlier and future
 entries are untouched. Omit `max_step` to retain unrestricted global bounds.
+
+With `refit_previous_intervals`, each fitted interval is bounded against the
+preceding value as the proposal moves forward in time.
 
 Soft penalties follow the approach in
 [MocosSimCMAESOptimizer](https://github.com/marcinb-pwr/MocosSimCMAESOptimizer/blob/c07a1eb/src/MocosSimCMAESOptimizer.jl#L3325):

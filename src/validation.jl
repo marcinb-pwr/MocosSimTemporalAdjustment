@@ -40,9 +40,7 @@ function validate_launcher(path::AbstractString, checkpoint::AbstractString;
     original = fit.evaluator.config
     config = LauncherConfig(; (key => (key==:output_dir ? joinpath(directory,"runs") :
         getfield(original,key)) for key in fieldnames(LauncherConfig))...)
-    evaluator = LauncherEvaluator(config,fit.evaluator.parameter_paths,fit.evaluator.targets;
-        smoothing_days=fit.evaluator.smoothing_days,
-        integer_parameters=collect(fit.evaluator.integer_parameters))
+    evaluator = _with_launcher_config(fit.evaluator, config)
     fit.execution.progress && println(stderr,"Validation: $(length(training)) candidates × $repetitions fresh seeds; horizon=$(saved.horizon)")
     validated = _evaluate_candidates(evaluator,getfield.(training,:values),saved.horizon,seeds,fit.execution;
         regularizer=(v,h)->_temporal_penalty(v,fit.temporal,h,fit.temporal_controls).total)
@@ -71,8 +69,9 @@ function validate_launcher(path::AbstractString, checkpoint::AbstractString;
         "score_tolerance"=>score_tolerance,"candidates"=>rows))
     ranked = validated[order]
     if isfinite(first(ranked).score)
+        representative_seed = seeds[_representative_replicate(first(ranked))]
         _write_json(joinpath(directory,"best_config.json"),
-            render_candidate(evaluator,first(ranked).values,saved.horizon,first(seeds)))
+            render_candidate(evaluator,first(ranked).values,saved.horizon,representative_seed))
     end
     (directory=directory,candidates=ranked,replicate_seeds=seeds)
 end

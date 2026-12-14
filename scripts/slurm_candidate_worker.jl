@@ -40,22 +40,31 @@ function main()
 
     status = Dict{String,Any}("status" => "failed", "timed_out" => false,
         "exit_code" => nothing, "command" => command)
+    started = time_ns()
     try
         isfile(config_path) || error("candidate config is missing: $config_path")
         open(stdout_path, "w") do stdout_io
             open(stderr_path, "w") do stderr_io
                 process = run(pipeline(Cmd(Cmd(command); dir=project_dir);
                     stdout=stdout_io, stderr=stderr_io); wait=false)
-                timed = timedwait(() -> process_exited(process), timeout_seconds;
-                                  pollint=min(0.25, timeout_seconds))
-                if timed == :timed_out
-                    status["timed_out"] = true
-                    kill(process, Base.SIGKILL)
+                try
+                    timed = timedwait(() -> process_exited(process), timeout_seconds;
+                                      pollint=min(0.25, timeout_seconds))
+                    if timed == :timed_out
+                        status["timed_out"] = true
+                        kill(process, Base.SIGKILL)
+                    end
+                    wait(process)
+                    status["exit_code"] = process.exitcode
+                    status["termination_signal"] = process.termsignal
+                    timed == :timed_out && error("launcher timed out")
+                    success(process) || error("launcher exited with code $(process.exitcode)")
+                finally
+                    if !process_exited(process)
+                        kill(process, Base.SIGKILL)
+                        wait(process)
+                    end
                 end
-                wait(process)
-                status["exit_code"] = process.exitcode
-                timed == :timed_out && error("launcher timed out")
-                success(process) || error("launcher exited with code $(process.exitcode)")
             end
         end
         isfile(daily_path) || error("launcher did not write daily output")
@@ -64,6 +73,7 @@ function main()
         err isa InterruptException && rethrow()
         status["error"] = sprint(showerror, err)
     finally
+        status["elapsed_seconds"] = (time_ns() - started) / 1e9
         write_status(status_path, status)
     end
     status["status"] == "completed" || exit(1)

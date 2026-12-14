@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [ "$#" -lt 9 ]; then
-  echo "usage: slurm_candidate_worker.sh JULIA_BIN LIST_FILE JULIA_BIN PROJECT_DIR ADVANCED_CLI TIMEOUT THREADS COMPILED_MODULES WRITE_SUMMARY" >&2
+if [ "$#" -ne 11 ]; then
+  echo "usage: slurm_candidate_worker.sh JULIA_BIN FIT_PROJECT WORKER_SOURCE LIST_FILE LAUNCHER_JULIA LAUNCHER_PROJECT ADVANCED_CLI TIMEOUT THREADS COMPILED_MODULES WRITE_SUMMARY" >&2
   exit 2
 fi
 
-JULIA_BIN="$1"
-shift
-REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+julia_bin="$1"
+fit_project="$2"
+worker_source="$3"
+shift 3
 
-exec "$JULIA_BIN" --startup-file=no --project="$REPO" \
-  "$REPO/scripts/slurm_candidate_worker.jl" "$@"
+exec "$julia_bin" --startup-file=no --project="$fit_project" "$worker_source" "$@"

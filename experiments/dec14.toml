@@ -1,0 +1,83 @@
+# Limit the first fit to the period where Dec3 lost the spring decline.
+# The seed JSON supplies the fixed Saxony school calendar and the school,
+# class, household and severity values for the fit.
+parameters = []
+
+[launcher]
+project_dir = "${MOCOSSIM_LAUNCHER_DIR}"
+base_config = "dec14.json"
+output_dir = "../runs/dec14"
+threads = 1
+num_trajectories = 1
+timeout_seconds = 3600.0
+compiled_modules = true
+write_summary = false
+
+[execution]
+backend = "local"
+max_workers = 3
+progress = true
+progress_interval_seconds = 30.0
+
+# Select backend = "slurm" above for candidate arrays on a shared filesystem.
+[execution.slurm]
+cpus_per_task = 1
+memory = "6G"
+time_limit = "01:15:00"
+poll_interval_seconds = 10.0
+
+[temporal_constraints]
+max_step = 0.25
+smoothness_weight = 0.05
+reversal_weight = 0.02
+
+[search]
+optimizer = "bayesian"
+bayesian_batch_size = 6
+horizons = [60, 90, 120, 150, 180, 210, 224, 240, 254, 270, 284, 298, 300]
+include_base_candidate = true
+refit_previous_intervals = 1
+survivors = 6
+random_starts = 16
+trials_per_survivor = 2
+repetitions = 3
+min_successful_replicates = 2
+max_rounds_per_horizon = 2
+score_tolerance = 0.40
+require_tolerance = true
+initial_radius = 0.14
+radius_decay = 1.0
+min_separation = 0.03
+seed = 42
+
+[scoring]
+smoothing_days = 7
+recent_days = 28
+recent_weight = 0.25
+bias_weight = 0.35
+recent_scale_floor_fraction = 0.25
+
+[[metrics]]
+name = "daily_detections"
+file = "../gt/daily_age_total_detections.csv"
+weight = 1.0
+
+[[metrics]]
+name = "daily_deaths"
+file = "../gt/daily_age_total_deaths.csv"
+weight = 1.0
+
+[[temporal_parameters]]
+path = "infection_modulation"
+lower = 0.10
+upper = 1.00
+
+[[temporal_parameters]]
+path = "mild_detection_modulation"
+lower = 0.05
+upper = 1.00
+
+[[temporal_parameters]]
+path = "tracing_modulation"
+lower = 0.00
+upper = 1.00

@@ -10,7 +10,7 @@ using LinearAlgebra
 using TOML
 
 export Parameter, TemporalParameter, TemporalControls, SearchOptions, ExecutionOptions, SlurmOptions, Candidate, temporal_search, load_checkpoint,
-       day_horizons, LauncherConfig, MetricTarget, LauncherEvaluator,
+       day_horizons, LauncherConfig, MetricTarget, LauncherEvaluator, ScoringOptions,
        load_observations, score_daily, render_candidate, fit_launcher, load_fit_config, validate_launcher,
        benchmark_launcher, grid_warmup
 
@@ -61,6 +61,12 @@ struct Candidate
     score::Float64
     horizon::Int
     replicate_scores::Vector{Float64}
+end
+
+function _representative_replicate(candidate::Candidate)
+    scores = candidate.replicate_scores
+    data_score = median(filter(isfinite, scores))
+    argmin(abs.(scores .- data_score))
 end
 
 function _validate(parameters, options)
@@ -155,13 +161,14 @@ load_checkpoint(path::AbstractString) = open(deserialize, path)
 # Adapters may provide actionable diagnostics without coupling the search to their I/O.
 _evaluation_failure_hint(evaluator, horizon) = ""
 _cancel_evaluations(evaluator) = nothing
+_checkpoint_scoring(evaluator) = nothing
 
 """
     temporal_search(evaluator, parameters; options=SearchOptions(), initial=[],
                     resume_from=nothing, warm_start_from=nothing,
                     temporal=TemporalParameter[], temporal_controls=TemporalControls(),
                     execution=ExecutionOptions(), min_successful_replicates=nothing,
-                    optimizer=nothing, bayesian_batch_size=nothing)
+                    optimizer=nothing, bayesian_batch_size=nothing, refit_previous_intervals=0)
 
 Fit progressively longer prefixes of a time series. `evaluator(values, horizon, seed)`
 must run the simulator and return a finite loss (lower is better). At each horizon,
@@ -172,8 +179,9 @@ mandatory tolerance is missed, save the stage and stop before the next horizon.
 A candidate needs a strict majority of finite replicates by default; pass
 `min_successful_replicates` to change this. The candidate score is the median
 finite loss plus temporal regularization. If no candidate qualifies after the
-last round, save the stage and stop. Temporal step limits
-constrain only the active interval against each survivor's preceding interval.
+last round, save the stage and stop. By default only the active temporal interval
+is fitted. Use `refit_previous_intervals` to fit preceding intervals jointly.
+Temporal step limits apply in chronological order across all fitted intervals.
 
 `optimizer=:bayesian` learns from the scores observed at the current horizon
 and chooses the next batch from proposals that obey the temporal bounds.
@@ -197,7 +205,8 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
                          execution::ExecutionOptions=ExecutionOptions(),
                          min_successful_replicates::Union{Nothing,Int}=nothing,
                          optimizer::Union{Nothing,Symbol}=nothing,
-                         bayesian_batch_size::Union{Nothing,Int}=nothing)
+                         bayesian_batch_size::Union{Nothing,Int}=nothing,
+                         refit_previous_intervals::Int=0)
     resume_from !== nothing && warm_start_from !== nothing &&
         throw(ArgumentError("resume_from and warm_start_from are mutually exclusive"))
     isempty(temporal) && (temporal_controls.max_step !== nothing ||
@@ -205,6 +214,9 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
         throw(ArgumentError("temporal constraints require temporal parameters"))
     isempty(temporal) || all(p -> p in parameters, _temporal_parameters(temporal)) ||
         throw(ArgumentError("parameters must include all expanded temporal entries"))
+    refit_previous_intervals >= 0 || throw(ArgumentError("refit_previous_intervals must be nonnegative"))
+    refit_previous_intervals == 0 || !isempty(temporal) ||
+        throw(ArgumentError("refit_previous_intervals requires temporal parameters"))
     _validate(parameters, options)
     _validate_search_optimizer(optimizer, bayesian_batch_size)
     selected_optimizer = something(optimizer, :heuristic)
@@ -223,6 +235,8 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
     radius = options.initial_radius
     first_stage = 1
     survivors = Candidate[]
+    retry_seeds = nothing
+    scoring = _checkpoint_scoring(evaluator)
     checkpoint_path = resume_from === nothing ? warm_start_from : resume_from
     if checkpoint_path !== nothing
         isempty(initial) || throw(ArgumentError("initial and a checkpoint start are mutually exclusive"))
@@ -248,6 +262,13 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
                 throw(ArgumentError("resume temporal definitions differ"))
             isequal(get(saved,:temporal_controls,TemporalControls()),temporal_controls) ||
                 throw(ArgumentError("resume temporal constraints differ; use warm_start_from for a changed experiment"))
+            get(saved, :refit_previous_intervals, 0) == refit_previous_intervals ||
+                throw(ArgumentError("resume interval refitting differs; use warm_start_from for a changed experiment"))
+            saved_scoring = get(saved, :scoring, nothing)
+            compatible_scoring = saved_scoring === nothing ?
+                (scoring === nothing || scoring.recent.recent_days == 0) : isequal(saved_scoring, scoring)
+            compatible_scoring ||
+                throw(ArgumentError("resume scoring differs; use warm_start_from for a changed experiment"))
         else
             !isempty(temporal) || throw(ArgumentError("warm start requires temporal vectors"))
             previous_temporal = get(saved,:temporal,TemporalParameter[])
@@ -264,16 +285,25 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
                 options.horizons[1:saved.stage] == saved.options.horizons[1:saved.stage] ||
                 throw(ArgumentError("warm start must preserve the completed horizon prefix"))
         end
+        warm_start_options = (:horizons, :repetitions, :score_tolerance, :random_starts,
+                              :trials_per_survivor, :max_rounds_per_horizon, :initial_radius, :radius_decay)
         all(isequal(getfield(saved.options, k), getfield(options, k))
             for k in fieldnames(SearchOptions)
-            if k != :checkpoint_dir && !(warm_start_from !== nothing &&
-                k in (:horizons,:repetitions,:score_tolerance))) ||
+            if k != :checkpoint_dir && !(warm_start_from !== nothing && k in warm_start_options)) ||
             throw(ArgumentError("resume search options differ"))
         saved.accepted || warm_start_from !== nothing ||
             throw(ArgumentError("cannot resume past an unaccepted stage"))
         rng = deepcopy(saved.rng)
         parents = [copy(c.values) for c in saved.survivors]
         if warm_start_from !== nothing
+            if !saved.accepted && isempty(parents)
+                parents = copy.(get(saved, :retry_parents, Dict{Symbol,Float64}[]))
+                isempty(parents) && saved.stage > 1 &&
+                    throw(ArgumentError("failed checkpoint has no candidate history; warm start from the preceding accepted stage"))
+                if saved.options.repetitions == options.repetitions
+                    retry_seeds = saved.replicate_seeds
+                end
+            end
             parents = [merge(_temporal_defaults(temporal), parent) for parent in parents]
             # A warm start may tighten scalar bounds; preserve temporal history.
             scalar_names = Set(p.name for p in new_scalars)
@@ -287,7 +317,11 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
             execution.progress && println(stderr,"Warm start: scalar values clipped to new bounds=$clipped")
         end
         # A changed experiment may retry a failed stage; it must not skip it.
-        radius = saved.accepted ? saved.next_radius : saved.radius
+        radius = if warm_start_from !== nothing && options.initial_radius != saved.options.initial_radius
+            options.initial_radius
+        else
+            saved.accepted ? saved.next_radius : saved.radius
+        end
         first_stage = saved.stage + (saved.accepted ? 1 : 0)
         warm_start_from !== nothing && !saved.accepted && execution.progress &&
             println(stderr,"Warm start: retrying unaccepted horizon ",saved.horizon)
@@ -300,10 +334,13 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
         selected_optimizer === :bayesian ? " (adaptive batch size $adaptive_batch_size)" : "")
     for (stage, horizon) in enumerate(options.horizons)
         stage < first_stage && continue
-        active_parameters = _active_parameters(parameters, temporal, horizon)
-        parents = [_constrain_temporal!(copy(parent),temporal,horizon,temporal_controls) for parent in parents]
+        active_parameters = _active_parameters(parameters, temporal, horizon; refit_previous_intervals)
+        parents = [_constrain_temporal!(copy(parent), temporal, horizon, temporal_controls;
+                                       refit_previous_intervals) for parent in parents]
+        stage_parents = parents
         # Paired seeds make comparisons fair across candidates and refinement rounds.
-        seeds = rand(rng, 1:typemax(Int32), options.repetitions)
+        seeds = retry_seeds === nothing ? rand(rng, 1:typemax(Int32), options.repetitions) : retry_seeds
+        retry_seeds = nothing
         rounds = 0
         round_evaluations = Vector{Candidate}[]
         survivors = Candidate[]
@@ -315,9 +352,9 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
             random_count = stage == 1 && round == 1 ? options.random_starts : max(1, options.random_starts ÷ 4)
             refine = stage > 1 || round > 1
             propose_random = () -> _random_proposal(rng, active_parameters, temporal, parents;
-                horizon, controls=temporal_controls)
+                horizon, controls=temporal_controls, refit_previous_intervals)
             propose_local = parent -> _mutate_proposal(rng, parent, active_parameters, radius, temporal;
-                horizon, controls=temporal_controls)
+                horizon, controls=temporal_controls, refit_previous_intervals)
             evaluate = proposals -> _evaluate_candidates(evaluator, proposals, horizon, seeds, execution;
                 round, max_rounds=options.max_rounds_per_horizon,
                 min_successful_replicates=minimum_successes, regularizer)
@@ -336,7 +373,7 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
                     end
                 end
                 execution.progress && _report_temporal_proposals(stderr, temporal, proposals,
-                    horizon, round, length(parents), random_count)
+                    horizon, round, length(parents), random_count; refit_previous_intervals)
                 evaluate(proposals)
             end
             push!(round_evaluations, candidates)
@@ -350,24 +387,37 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
         met = !isempty(survivors) &&
             (options.score_tolerance === nothing || first(survivors).score <= options.score_tolerance)
         accepted = !isempty(survivors) && (met || !options.require_tolerance)
+        stage_status = if isempty(survivors)
+            :all_evaluations_failed
+        elseif options.score_tolerance === nothing
+            :completed
+        else
+            met ? :tolerance_met : :above_tolerance
+        end
         next_radius = max(radius * options.radius_decay, 1e-4)
         state = (schema_version=1, stage=stage, horizon=horizon, radius=radius,
                  next_radius=next_radius, rng=deepcopy(rng), rounds=rounds,
-                 replicate_seeds=seeds, tolerance_met=met, accepted=accepted,
+                 replicate_seeds=seeds, status=stage_status, tolerance_met=met, accepted=accepted,
                  min_successful_replicates=minimum_successes, round_evaluations=round_evaluations,
+                 scoring=scoring, refit_previous_intervals=refit_previous_intervals,
                  optimizer=selected_optimizer, bayesian_batch_size=adaptive_batch_size,
                  survivors=survivors, options=options, parameters=parameters)
+        isempty(survivors) && (state = merge(state, (; retry_parents=stage_parents)))
         isempty(temporal) || (state = merge(state, (temporal=temporal,temporal_controls=temporal_controls,
             temporal_interval_policy=TEMPORAL_INTERVAL_POLICY)))
         warm_start_from === nothing || (state = merge(state, (warm_start_from=abspath(warm_start_from),)))
         _save_checkpoint(joinpath(options.checkpoint_dir,
                                   "stage_$(lpad(stage, 3, '0'))_day_$(horizon).jls"), state)
+        if execution.progress
+            best_score = isempty(survivors) ? "unavailable" : string(first(survivors).score)
+            println(stderr, "day=$horizon status=$stage_status accepted=$accepted best_score=$best_score")
+        end
         if !accepted
             if isempty(survivors)
-                options.score_tolerance !== nothing && options.require_tolerance || return survivors
+                hint = _evaluation_failure_hint(evaluator, horizon)
+                isempty(hint) && (options.score_tolerance === nothing || !options.require_tolerance) && return survivors
                 error("All candidate evaluations failed at day $horizon; checkpoint saved. " *
-                      "No candidate met the minimum successful replicate count." *
-                      _evaluation_failure_hint(evaluator, horizon))
+                      "No candidate met the minimum successful replicate count." * hint)
             end
             error("Score tolerance $(options.score_tolerance) not reached at day $horizon " *
                   "after $rounds rounds (best=$(first(survivors).score)); checkpoint saved")
