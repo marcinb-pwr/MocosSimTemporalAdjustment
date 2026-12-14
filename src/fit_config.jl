@@ -30,7 +30,10 @@ end
 
 """Load and preflight a TOML fit profile without creating output or launching Julia."""
 function load_fit_config(path::AbstractString)
-    raw = TOML.parsefile(path)
+    _load_fit_config(path, TOML.parsefile(path))
+end
+
+function _load_fit_config(path, raw)
     base = dirname(abspath(path))
     _reject_unknown(raw, ["launcher", "search", "parameters", "temporal_parameters", "temporal_constraints",
                           "metrics", "scoring", "execution", "adaptive_checkpoints"], "top-level")

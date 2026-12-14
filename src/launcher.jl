@@ -277,9 +277,7 @@ function _cancel_evaluations(evaluator::LauncherEvaluator)
     nothing
 end
 
-"""Make the exact JSON object used for one full-prefix launcher run."""
-function render_candidate(evaluator::LauncherEvaluator, values::AbstractDict, horizon::Int, seed::Int)
-    horizon > 0 || throw(ArgumentError("horizon must be positive"))
+function _config_with_parameters(evaluator::LauncherEvaluator, values::AbstractDict)
     Set(keys(values)) == Set(keys(evaluator.parameter_paths)) ||
         throw(ArgumentError("candidate names must match parameter mappings exactly"))
     candidate = deepcopy(evaluator.base)
@@ -288,6 +286,13 @@ function render_candidate(evaluator::LauncherEvaluator, values::AbstractDict, ho
         isfinite(value) || throw(ArgumentError("nonfinite parameter $name"))
         _set_path!(candidate, path, name in evaluator.integer_parameters ? round(Int, value) : value)
     end
+    candidate
+end
+
+"""Make the exact JSON object used for one full-prefix launcher run."""
+function render_candidate(evaluator::LauncherEvaluator, values::AbstractDict, horizon::Int, seed::Int)
+    horizon > 0 || throw(ArgumentError("horizon must be positive"))
+    candidate = _config_with_parameters(evaluator, values)
     candidate["stop_simulation_time"] = horizon
     candidate["params_seed"] = seed
     candidate["num_trajectories"] = evaluator.config.num_trajectories
