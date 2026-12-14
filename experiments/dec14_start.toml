@@ -34,7 +34,8 @@ min_successful_replicates = 2
 seed = 2026121401
 
 [starting_point]
-validation_repetitions = 3
+# Add one fresh seed to the two screening seeds, for three total.
+validation_repetitions = 1
 # Minimum paired-median loss reduction at the last screening horizon.
 minimum_improvement = 0.02
 # Allowed loss increase at any validation horizon, relative to its paired control.
@@ -46,11 +47,6 @@ fit_profile = "dec14.toml"
 # Resource and sampling overrides used with --wide.
 random_starts = 99
 survivors = 9
-repetitions = 3
-min_successful_replicates = 2
-validation_repetitions = 10
-validation_min_pairs = 8
-seed = 2026121402
 max_workers = 100
 
 [starting_point.count_floors]

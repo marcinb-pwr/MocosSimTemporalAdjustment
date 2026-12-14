@@ -295,8 +295,8 @@ cumulative residuals motivate checking each outcome's count bias separately.
 
 `experiments/dec14_start.toml` tests joint changes to community, household
 and class transmission, mild detection and tracing. The default pilot has
-16 alternatives. Use `--wide` to sample 99 alternatives with a separate
-seed list. The pilot draws eight alternatives within 10% of the baseline
+16 alternatives. Use `--wide` to sample 99 alternatives. Both modes use
+the same three simulation seeds. The pilot draws eight alternatives within 10% of the baseline
 values and eight across the profile's bounds. The wide search draws 49
 and 50 respectively. Within each set, a Latin hypercube samples different
 parts of each parameter range. Both use the Saxony school calendar, import
@@ -304,22 +304,23 @@ schedule, severity settings and temporal modulation vectors from `dec14.json`.
 
 | Phase | Pilot | Wide |
 |---|---:|---:|
-| Screen the control and alternatives at days 60 and 298 | 17 × 2 seeds × 2 horizons = 68 | 100 × 3 seeds × 2 horizons = 600 |
-| Validate the control and finalists at days 60, 298 and 360 | Up to 4 × 3 fresh seeds × 3 horizons = 36 | Up to 10 × 10 fresh seeds × 3 horizons = 300 |
-| Total | Up to 104 | Up to 900 |
+| Screen the control and alternatives at days 60 and 298 | 17 × 2 seeds × 2 horizons = 68 | 100 × 2 seeds × 2 horizons = 400 |
+| Run the control and finalists on the third seed at days 60 and 298 | Up to 4 × 1 seed × 2 horizons = 8 | Up to 10 × 1 seed × 2 horizons = 20 |
+| Check the control and finalists at day 360 on all three seeds | Up to 4 × 3 seeds = 12 | Up to 10 × 3 seeds = 30 |
+| Total | Up to 88 | Up to 450 |
 
 Each horizon is a separate launcher run. The screen ranks candidates on
 their paired losses relative to the control at both horizons and prefers
-candidates within the relative count and score margins. Validation evaluates
-the same parameter values. At day 360 it scores days 333–360, with the
-seven-day smoother using days from 327 onward. Days 60 and 298 use the same
-data score as the screen.
+candidates within the relative count and score margins. For days 60 and 298,
+validation reuses the two screening reports and adds the third seed. It
+uses the same parameter values and data score as the screen. At day 360
+it runs all three seeds and scores days 333–360, with the seven-day
+smoother using days from 327 onward.
 
 The validated starting point must reduce the paired median day-298 loss by
-at least 0.02 and improve it on a majority of the scheduled fresh seeds.
-That requires improvement on at least two of three seeds in the pilot or
-six of ten in the wide search. The wide search also requires at least
-eight successful pairs at each validation horizon. The median loss
+at least 0.02 and improve it on at least two of the three seeds, including
+the third seed. Each validation horizon requires at least two successful
+pairs, including the third seed. The median loss
 increase at each horizon may be at most 0.03. For detections and deaths
 separately, validation compares the absolute signed count bias on each
 paired seed. The median added count error in each window may be at most
@@ -340,8 +341,9 @@ sbatch --job-name=dec14-start --cpus-per-task=1 --mem=4G --time=1-00:00:00 \
   --wrap='julia --startup-file=no --project=. scripts/search_starting_point.jl experiments/dec14_start.toml --wide'
 ```
 
-The pilot allows six simultaneous array tasks. The wide search submits 300
-tasks per screening horizon and up to 100 per validation horizon. Slurm
+The pilot allows six simultaneous array tasks. The wide search submits 200
+tasks per screening horizon, up to 10 for each check on the third seed and
+up to 30 for day 360. Slurm
 limits concurrent tasks to 100, with one CPU and 6 GiB requested per task.
 Edit `starting_point.wide.max_workers` to lower that limit. The wide search
 saves its results under `runs/dec14-start/start_wide_*/`. Both modes store

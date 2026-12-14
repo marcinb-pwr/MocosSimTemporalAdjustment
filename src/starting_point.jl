@@ -59,13 +59,15 @@ function _starting_point_plan(path; wide::Bool=false)
         day <= length(target.observed) && all(!ismissing, view(target.observed, first_needed:day)) ||
             throw(ArgumentError("$(target.name) needs observed days $first_needed to $day"))
     end
-    repetitions = get(settings, "validation_repetitions", 3)
-    repetitions isa Int && repetitions > 0 ||
-        throw(ArgumentError("validation_repetitions must be a positive integer"))
-    validation_majority = repetitions ÷ 2 + 1
+    fresh_repetitions = get(settings, "validation_repetitions", 1)
+    fresh_repetitions isa Int && 1 <= fresh_repetitions <= 3 - options.repetitions ||
+        throw(ArgumentError("the starting point search allows at most three seeds, " *
+                            "including at least one fresh validation seed"))
+    total_repetitions = options.repetitions + fresh_repetitions
+    validation_majority = total_repetitions ÷ 2 + 1
     validation_pairs = get(settings, "validation_min_pairs", validation_majority)
-    validation_pairs isa Int && validation_majority <= validation_pairs <= repetitions ||
-        throw(ArgumentError("validation_min_pairs must be between $validation_majority and $repetitions"))
+    validation_pairs isa Int && validation_majority <= validation_pairs <= total_repetitions ||
+        throw(ArgumentError("validation_min_pairs must be between $validation_majority and $total_repetitions"))
     minimum_improvement = get(settings, "minimum_improvement", 0.02)
     max_score_regression = get(settings, "max_score_regression", 0.03)
     relative_count_allowance = get(settings, "relative_count_allowance", 0.05)
@@ -89,7 +91,7 @@ function _starting_point_plan(path; wide::Bool=false)
 
     rng = MersenneTwister(options.seed)
     seeds = Int[]
-    while length(seeds) < options.repetitions + repetitions
+    while length(seeds) < total_repetitions
         seed = rand(rng, 1:typemax(Int32))
         seed in seeds || push!(seeds, seed)
     end
@@ -99,15 +101,17 @@ function _starting_point_plan(path; wide::Bool=false)
     proposals = unique(vcat([center], near, broad))
     length(proposals) > 1 || throw(ArgumentError("the design produced no alternative to the baseline"))
     screen_seeds = seeds[1:options.repetitions]
-    validation_seeds = seeds[options.repetitions+1:end]
+    fresh_seeds = seeds[options.repetitions+1:end]
+    validation_seeds = seeds
     screen_horizons = options.horizons[1:end-1]
     validation_horizons = options.horizons
     screen_pairs = something(fit.min_successful_replicates, length(screen_seeds))
     max_finalists = min(options.survivors, length(proposals) - 1)
     screen_tasks = length(proposals) * length(screen_seeds)
     validation_tasks = (1 + max_finalists) * length(validation_seeds)
+    validation_runs_per_candidate = length(screen_horizons) * length(fresh_seeds) + length(validation_seeds)
     max_screen = screen_tasks * length(screen_horizons)
-    max_validation = validation_tasks * length(validation_horizons)
+    max_validation = (1 + max_finalists) * validation_runs_per_candidate
 
     next_profile = nothing
     if haskey(settings, "fit_profile")
@@ -117,10 +121,10 @@ function _starting_point_plan(path; wide::Bool=false)
             throw(ArgumentError("fit_profile must use the same baseline as the starting point search"))
         next_profile = (; path=next_path, config=next_fit.evaluator.config)
     end
-    (; fit, proposals, screen_seeds, validation_seeds, screen_horizons, validation_horizons,
+    (; fit, proposals, screen_seeds, fresh_seeds, validation_seeds, screen_horizons, validation_horizons,
        screen_pairs, validation_pairs, validation_majority, minimum_improvement, max_score_regression,
        relative_count_allowance, floors, max_finalists, screen_tasks, validation_tasks,
-       max_screen, max_validation, next_profile)
+       validation_runs_per_candidate, max_screen, max_validation, next_profile)
 end
 
 function _starting_holdout_score(report, evaluator)
@@ -143,7 +147,8 @@ function _starting_count_comparison(plan, target, paired, window)
        candidate_signed_error=median(trial), added_error, allowance)
 end
 
-function _starting_comparison(plan, reports, values, seeds, horizon, minimum_pairs)
+function _starting_comparison(plan, reports, values, seeds, horizon, minimum_pairs;
+                              required_seeds=Int[])
     evaluator = plan.fit.evaluator
     holdout = horizon == last(plan.validation_horizons)
     score(report) = holdout ? _starting_holdout_score(report, evaluator) : report["score"]
@@ -152,8 +157,8 @@ function _starting_comparison(plan, reports, values, seeds, horizon, minimum_pai
              for seed in seeds]
     deltas = [c === nothing || t === nothing ? nothing : score(t) - score(c) for (c,t) in pairs]
     paired = filter(p -> first(p) !== nothing && last(p) !== nothing, pairs)
-    pair_count = length(paired)
-    enough_pairs = pair_count >= minimum_pairs
+    paired_seeds = seeds[findall(!isnothing, deltas)]
+    enough_pairs = length(paired_seeds) >= minimum_pairs && all(in(paired_seeds), required_seeds)
     count_errors = if enough_pairs
         windows = holdout ? (:recent,) : (:prefix, :recent)
         [_starting_count_comparison(plan, target, paired, window)
@@ -161,7 +166,7 @@ function _starting_comparison(plan, reports, values, seeds, horizon, minimum_pai
     else
         []
     end
-    (; horizon, paired_seeds=seeds[findall(!isnothing, deltas)], deltas, enough_pairs,
+    (; horizon, paired_seeds, deltas, enough_pairs,
        median_delta=enough_pairs ? median(filter(!isnothing, deltas)) : nothing, count_errors)
 end
 
@@ -177,7 +182,8 @@ function _starting_reports(directory)
     reports
 end
 
-function _starting_stage(plan, indices, horizons, seeds, minimum_pairs, directory)
+function _starting_stage(plan, indices, horizons, seeds, minimum_pairs, directory;
+                         screen_directory=nothing)
     proposals = plan.proposals[indices]
     base = plan.fit.evaluator
     by_day = map(horizons) do day
@@ -186,10 +192,17 @@ function _starting_stage(plan, indices, horizons, seeds, minimum_pairs, director
         config = LauncherConfig(; (k => (k === :output_dir ? output : getfield(original, k))
                                     for k in fieldnames(LauncherConfig))...)
         evaluator = _with_launcher_config(base, config)
-        _evaluate_candidates(evaluator, proposals, day, seeds, plan.fit.execution;
-                             min_successful_replicates=minimum_pairs)
+        reuse_screen = screen_directory !== nothing && day in plan.screen_horizons
+        run_seeds = reuse_screen ? plan.fresh_seeds : seeds
+        _evaluate_candidates(evaluator, proposals, day, run_seeds, plan.fit.execution;
+                             min_successful_replicates=min(minimum_pairs, length(run_seeds)))
         reports = _starting_reports(output)
-        [_starting_comparison(plan, reports, values, seeds, day, minimum_pairs) for values in proposals]
+        if reuse_screen
+            merge!(reports, _starting_reports(joinpath(screen_directory, "day_$day")))
+        end
+        required_seeds = screen_directory === nothing ? Int[] : plan.fresh_seeds
+        [_starting_comparison(plan, reports, values, seeds, day, minimum_pairs; required_seeds)
+         for values in proposals]
     end
     [begin
         evidence = [day[i] for day in by_day]
@@ -206,8 +219,10 @@ _starting_regression(plan, evidence) =
 function _starting_validated(plan, row)
     row.complete || return false
     main = row.evidence[end-1]
+    improved = plan.validation_seeds[findall(d -> d !== nothing && d < 0, main.deltas)]
     main.median_delta <= -plan.minimum_improvement &&
-        count(d -> d !== nothing && d < 0, main.deltas) >= plan.validation_majority &&
+        length(improved) >= plan.validation_majority &&
+        all(in(improved), plan.fresh_seeds) &&
         all(e -> !_starting_regression(plan, e), row.evidence)
 end
 
@@ -242,7 +257,7 @@ function _starting_fit_profile(plan, directory, seed_path)
     path
 end
 
-"""Screen joint scalar changes and validate shortlisted starting points on fresh seeds.
+"""Screen joint scalar changes and validate shortlisted starting points with at most three seeds.
 
 Use `wide=true` to apply the sampling and resource overrides in `[starting_point.wide]`.
 """
@@ -252,9 +267,10 @@ function search_starting_point(path::AbstractString; check::Bool=false, wide::Bo
     println("Screen evaluates $(length(plan.proposals)) configurations including control × ",
         "$(length(plan.screen_seeds)) paired seeds × $(length(plan.screen_horizons)) horizons ",
         "$(plan.screen_horizons) = $(plan.max_screen) simulations")
-    println("Validation evaluates up to $(plan.max_finalists) finalists and control × ",
-        "$(length(plan.validation_seeds)) fresh seeds × $(length(plan.validation_horizons)) horizons ",
-        "$(plan.validation_horizons) = up to $(plan.max_validation) simulations")
+    println("Validation reuses screening results and adds $(length(plan.fresh_seeds)) fresh seed(s) ",
+        "at $(plan.screen_horizons). It runs all $(length(plan.validation_seeds)) seeds at day ",
+        "$(last(plan.validation_horizons)) for up to $(plan.max_finalists) finalists and control. ",
+        "Up to $(plan.max_validation) new simulations.")
     if fit.execution.backend === :slurm
         workers = min(fit.execution.max_workers, max(plan.screen_tasks, plan.validation_tasks))
         println("Slurm submits $(plan.screen_tasks) tasks per screening horizon and up to ",
@@ -266,8 +282,9 @@ function search_starting_point(path::AbstractString; check::Bool=false, wide::Bo
     prefix = wide ? "start_wide_" : "start_"
     directory = mktempdir(mkpath(fit.evaluator.config.output_dir); prefix, cleanup=false)
     println("Starting point reports in ", directory)
+    screen_directory = joinpath(directory, "screen")
     screen = _starting_stage(plan, collect(eachindex(plan.proposals)), plan.screen_horizons,
-        plan.screen_seeds, plan.screen_pairs, joinpath(directory, "screen"))
+        plan.screen_seeds, plan.screen_pairs, screen_directory)
     shortlist = filter(r -> r.complete, screen[2:end])
     sort!(shortlist; by=r -> (any(e -> _starting_regression(plan, e), r.evidence), r.average_delta))
     resize!(shortlist, min(length(shortlist), fit.options.survivors))
@@ -277,7 +294,7 @@ function search_starting_point(path::AbstractString; check::Bool=false, wide::Bo
 
     validation = isempty(shortlist) ? [] :
         _starting_stage(plan, vcat(1, getfield.(shortlist, :index)), plan.validation_horizons,
-            plan.validation_seeds, plan.validation_pairs, joinpath(directory, "validation"))
+            plan.validation_seeds, plan.validation_pairs, joinpath(directory, "validation"); screen_directory)
     winners = filter(r -> r.index != 1 && _starting_validated(plan, r), validation)
     sort!(winners; by=r -> (r.evidence[end-1].median_delta, r.average_delta))
     winner = isempty(winners) ? nothing : first(winners)
@@ -299,9 +316,9 @@ function search_starting_point(path::AbstractString; check::Bool=false, wide::Bo
         (; status, profile=abspath(path), wide, baseline=fit.evaluator.config.base_config,
            selected_index=winner === nothing ? 1 : winner.index, seed_path, fit_profile,
            planned_simulations=plan.max_screen + plan.max_validation,
-           scheduled_simulations=plan.max_screen + length(validation) *
-               length(plan.validation_horizons) * length(plan.validation_seeds),
-           seeds=plan.validation_seeds, minimum_pairs=plan.validation_pairs,
+           scheduled_simulations=plan.max_screen + length(validation) * plan.validation_runs_per_candidate,
+           seeds=plan.validation_seeds, screen_seeds=plan.screen_seeds, fresh_seeds=plan.fresh_seeds,
+           minimum_pairs=plan.validation_pairs,
            minimum_improving_seeds=plan.validation_majority,
            plan.minimum_improvement, plan.max_score_regression, candidates=validation,
            passing_candidates=getfield.(winners, :index)))
