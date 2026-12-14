@@ -330,14 +330,24 @@ at day 360. Dark figure estimates remain available in the simulation
 reports as a diagnostic.
 
 With the [bundled Saxony setup](../README.md#set-up-the-bundled-saxony-profiles)
-in place, preflight from the optimizer repository root and submit the
-controller. Omit `--wide` for the pilot. Add any cluster account and
-partition options to both the controller command and
-`execution.slurm.sbatch_args`.
+in place, instantiate the optimizer's manifest once with the Julia
+executable and depot that the Slurm job will use. Set `JULIA_LOAD_PATH`
+before preflight and export it to the controller and workers. With Julia
+1.7, an older package from the default environment can be loaded when
+the pinned version is missing from the depot. A JLD2 error about
+`Reexport` or a TranscodingStreams warning about `Test` can indicate this
+version mismatch. The commands below install the pinned packages and
+use the active project and Julia standard library for imports.
+
+Run from the optimizer repository root. Omit `--wide` for the pilot. Add
+any cluster account and partition options to both the controller command
+and `execution.slurm.sbatch_args`.
 
 ```bash
+export JULIA_LOAD_PATH='@:@stdlib'
+julia --startup-file=no --project=. -e 'using Pkg; Pkg.instantiate()'
 julia --startup-file=no --project=. scripts/search_starting_point.jl experiments/dec14_start.toml --wide --check
-sbatch --job-name=dec14-start --cpus-per-task=1 --mem=4G --time=1-00:00:00 \
+sbatch --job-name=dec14-start --cpus-per-task=1 --mem=4G --time=1-00:00:00 --export=ALL \
   --wrap='julia --startup-file=no --project=. scripts/search_starting_point.jl experiments/dec14_start.toml --wide'
 ```
 
