@@ -12,11 +12,28 @@ function _reject_unknown(section, allowed, label)
     isempty(unknown) || throw(ArgumentError("unknown $label settings: $(join(sort!(collect(unknown)), ", "))"))
 end
 
+function _load_adaptive_checkpoints(section)
+    section === nothing && return nothing
+    section isa AbstractDict || throw(ArgumentError("adaptive_checkpoints must be a table"))
+    _reject_unknown(section, fieldnames(AdaptiveCheckpoints), "adaptive_checkpoints")
+    settings = copy(section)
+    raw_limits = pop!(settings, "limits", Dict{String,Any}())
+    raw_limits isa AbstractDict || throw(ArgumentError("adaptive checkpoint limits must be tables by metric"))
+    limits = Dict{String,CountLimit}()
+    for (name, raw) in raw_limits
+        raw isa AbstractDict || throw(ArgumentError("adaptive checkpoint limit for $name must be a table"))
+        _reject_unknown(raw, fieldnames(CountLimit), "adaptive checkpoint limit for $name")
+        limits[name] = CountLimit(; (Symbol(k) => v for (k,v) in raw)...)
+    end
+    AdaptiveCheckpoints(; limits, (Symbol(k) => v for (k,v) in settings)...)
+end
+
 """Load and preflight a TOML fit profile without creating output or launching Julia."""
 function load_fit_config(path::AbstractString)
     raw = TOML.parsefile(path)
     base = dirname(abspath(path))
-    _reject_unknown(raw, ["launcher", "search", "parameters", "temporal_parameters", "temporal_constraints", "metrics", "scoring", "execution"], "top-level")
+    _reject_unknown(raw, ["launcher", "search", "parameters", "temporal_parameters", "temporal_constraints",
+                          "metrics", "scoring", "execution", "adaptive_checkpoints"], "top-level")
     launcher = copy(raw["launcher"])
     _reject_unknown(launcher, fieldnames(LauncherConfig), "launcher")
     for key in ("project_dir", "base_config", "advanced_cli", "output_dir", "input_base_dir")
@@ -112,6 +129,8 @@ function load_fit_config(path::AbstractString)
         end
     end
     _validate(parameters, options)
+    checkpoint_policy = _load_adaptive_checkpoints(get(raw, "adaptive_checkpoints", nothing))
+    _check_adaptive_options(checkpoint_policy, options)
     constraints = get(raw,"temporal_constraints",Dict{String,Any}())
     _reject_unknown(constraints,fieldnames(TemporalControls),"temporal constraint")
     temporal_controls = TemporalControls(; (Symbol(k)=>v for (k,v) in constraints)...)
@@ -131,7 +150,8 @@ function load_fit_config(path::AbstractString)
     smoothing_days = pop!(scoring, "smoothing_days", 7)
     scoring_options = ScoringOptions(; (Symbol(k) => v for (k,v) in scoring)...)
     evaluator = LauncherEvaluator(config, paths, targets;
-        smoothing_days, scoring=scoring_options, integer_parameters=integers)
+        smoothing_days, scoring=scoring_options, integer_parameters=integers, checkpoint_policy)
+    checkpoint_policy === nothing || _check_adaptive_observations(checkpoint_policy, options.horizons, targets)
     initial = Dict{Symbol,Float64}[]
     if include_base_candidate
         base = Dict(p.name => Float64(_get_path(evaluator.base, paths[p.name])) for p in parameters)
@@ -154,7 +174,7 @@ function load_fit_config(path::AbstractString)
      min_successful_replicates=min_successful_replicates,
      optimizer=optimizer, bayesian_batch_size=bayesian_batch_size,
      temporal=temporal, temporal_controls=temporal_controls, initial=initial,
-     refit_previous_intervals=refit_previous_intervals)
+     refit_previous_intervals=refit_previous_intervals, checkpoint_policy=checkpoint_policy)
 end
 
 """Fit a launcher TOML profile and export the best full-horizon JSON configuration."""
@@ -172,6 +192,8 @@ function fit_launcher(path::AbstractString; resume_from::Union{Nothing,AbstractS
         isempty(fit.temporal) || println(stderr,"Temporal interval policy: ",TEMPORAL_INTERVAL_POLICY)
         println(stderr, "Earlier intervals refitted per modulation: ", fit.refit_previous_intervals)
         println(stderr, "Recent scoring days: ", fit.evaluator.scoring.recent_days)
+        fit.checkpoint_policy === nothing || println(stderr, "Adaptive checkpoints: ",
+            fit.checkpoint_policy.mode, ", anchors=", fit.checkpoint_policy.anchors)
     end
     minimum_successes = fit.min_successful_replicates
     if resume_from === nothing
@@ -212,6 +234,7 @@ function fit_launcher(path::AbstractString; resume_from::Union{Nothing,AbstractS
              "replicate_seeds" => checkpoint.replicate_seeds,
              "min_successful_replicates" => get(checkpoint, :min_successful_replicates, fit.options.repetitions),
              "tolerance_met" => checkpoint.tolerance_met,
+             "adaptive_assessment" => get(checkpoint, :adaptive_assessment, nothing),
              "score_tolerance" => fit.options.score_tolerance,
              "best_config_seed" => best_config_seed))
     finalists

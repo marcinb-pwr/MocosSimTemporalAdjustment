@@ -46,8 +46,8 @@ julia --project=MocosSimTemporalAdjustment MocosSimTemporalAdjustment/scripts/sm
 ## Set up the bundled Saxony profiles
 
 The [Dec14 calibration notes](docs/dec14-calibration.md) cover the Dec2 and
-Dec3 run comparison, the day-300 fit profile, paired sensitivity screening,
-seed validation and Slurm.
+Dec3 run comparison, the 730-day fit with adaptive checkpoint diagnostics,
+paired sensitivity screening, seed validation and Slurm.
 
 From the optimizer repository root, use Julia 1.7.0 and Git LFS. Create a
 dedicated launcher checkout so the model pin applies to its own Julia project.
@@ -534,7 +534,8 @@ julia --project=. scripts/validate_launcher.jl experiments/saxony_temporal_fast.
 ```
 
 The positional options after the checkpoint are `SEEDS`, `TOP_N`, `TOLERANCE`,
-with defaults `5`, `3`, `0.65`. Any stage checkpoint may be checked. Use a profile
+with defaults `5`, `3` and `0.65` for standard profiles. Profiles with adaptive
+checkpoints default to the nominal fit tolerance. Any stage checkpoint may be checked. Use a profile
 with the same parameter/temporal definitions, constraints, seed JSON, model and
 observations; its exploration repetition count and threshold do not control
 validation. Seeds are paired across candidates, distinct from that checkpoint's

@@ -63,6 +63,8 @@ struct Candidate
     replicate_scores::Vector{Float64}
 end
 
+include("adaptive_checkpoints.jl")
+
 function _representative_replicate(candidate::Candidate)
     scores = candidate.replicate_scores
     data_score = median(filter(isfinite, scores))
@@ -130,19 +132,20 @@ function _distance(a, b, parameters)
     sqrt(sum((_unit(p, a[p.name]) - _unit(p, b[p.name]))^2 for p in parameters))
 end
 
-function _select(candidates, n, separation, parameters)
+function _select(candidates, n, separation, parameters; by=c -> c.score)
     selected = Candidate[]
-    for candidate in sort(candidates; by=c -> c.score)
+    ranked = sort(candidates; by)
+    for candidate in ranked
         all(_distance(candidate.values, other.values, parameters) >= separation for other in selected) &&
             push!(selected, candidate)
         length(selected) == n && break
     end
     # Diversity is a preference, not a reason to return fewer than requested.
-    for candidate in sort(candidates; by=c -> c.score)
+    for candidate in ranked
         length(selected) >= min(n, length(candidates)) && break
         candidate in selected || push!(selected, candidate)
     end
-    sort!(selected; by=c -> c.score)
+    sort!(selected; by)
 end
 
 function _save_checkpoint(path, state)
@@ -194,6 +197,10 @@ the optimizer, RNG, radius and minimum replicate count after an accepted stage;
 search options (except the checkpoint directory) and parameter definitions must match.
 `execution.max_workers` bounds concurrent candidate evaluations and may change
 on resume. Proposal RNG generation and result ordering do not depend on scheduling.
+
+A launcher with an adaptive checkpoint policy in enforce mode also checks
+per-target count error. A provisional stage may advance one short step. Only a
+confirmed stage can finish the fit. The checkpoint retains the recovery point.
 """
 function temporal_search(evaluator, parameters::Vector{Parameter};
                          options::SearchOptions=SearchOptions(),
@@ -218,6 +225,10 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
     refit_previous_intervals == 0 || !isempty(temporal) ||
         throw(ArgumentError("refit_previous_intervals requires temporal parameters"))
     _validate(parameters, options)
+    policy = _checkpoint_policy(evaluator)
+    _check_adaptive_options(policy, options)
+    policy_key = _checkpoint_policy_key(policy)
+    enforce = policy !== nothing && policy.mode === :enforce
     _validate_search_optimizer(optimizer, bayesian_batch_size)
     selected_optimizer = something(optimizer, :heuristic)
     adaptive_batch_size = something(bayesian_batch_size, 8)
@@ -236,6 +247,8 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
     first_stage = 1
     survivors = Candidate[]
     retry_seeds = nothing
+    previous_provisional = false
+    last_confirmed = nothing
     scoring = _checkpoint_scoring(evaluator)
     checkpoint_path = resume_from === nothing ? warm_start_from : resume_from
     if checkpoint_path !== nothing
@@ -248,7 +261,9 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
         selected_optimizer = something(optimizer, saved_optimizer)
         adaptive_batch_size = something(bayesian_batch_size, saved_batch_size)
         _validate_search_optimizer(selected_optimizer, adaptive_batch_size)
+        same_policy = isequal(get(saved, :checkpoint_policy, nothing), policy_key)
         if warm_start_from === nothing
+            same_policy || throw(ArgumentError("resume adaptive checkpoint policy differs; use warm_start_from"))
             selected_optimizer == saved_optimizer ||
                 throw(ArgumentError("resume optimizer differs; use warm_start_from to change it"))
             selected_optimizer === :bayesian && adaptive_batch_size != saved_batch_size &&
@@ -286,23 +301,29 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
                 throw(ArgumentError("warm start must preserve the completed horizon prefix"))
         end
         warm_start_options = (:horizons, :repetitions, :score_tolerance, :random_starts,
-                              :trials_per_survivor, :max_rounds_per_horizon, :initial_radius, :radius_decay)
+                              :trials_per_survivor, :max_rounds_per_horizon, :initial_radius, :radius_decay,
+                              :require_tolerance)
         all(isequal(getfield(saved.options, k), getfield(options, k))
             for k in fieldnames(SearchOptions)
             if k != :checkpoint_dir && !(warm_start_from !== nothing && k in warm_start_options)) ||
             throw(ArgumentError("resume search options differ"))
-        saved.accepted || warm_start_from !== nothing ||
+        saved_provisional = get(saved, :provisional, false)
+        saved.accepted || saved_provisional || warm_start_from !== nothing ||
             throw(ArgumentError("cannot resume past an unaccepted stage"))
+        advance_saved = (saved.accepted && !(enforce && !same_policy)) ||
+                        (saved_provisional && warm_start_from === nothing)
+        previous_provisional = advance_saved ? saved_provisional : get(saved, :previous_provisional, false)
+        same_policy && (last_confirmed = get(saved, :last_confirmed, nothing))
         rng = deepcopy(saved.rng)
         parents = [copy(c.values) for c in saved.survivors]
         if warm_start_from !== nothing
-            if !saved.accepted && isempty(parents)
+            if !advance_saved && isempty(parents)
                 parents = copy.(get(saved, :retry_parents, Dict{Symbol,Float64}[]))
                 isempty(parents) && saved.stage > 1 &&
                     throw(ArgumentError("failed checkpoint has no candidate history; warm start from the preceding accepted stage"))
-                if saved.options.repetitions == options.repetitions
-                    retry_seeds = saved.replicate_seeds
-                end
+            end
+            if !advance_saved && (enforce || isempty(saved.survivors)) && saved.options.repetitions == options.repetitions
+                retry_seeds = saved.replicate_seeds
             end
             parents = [merge(_temporal_defaults(temporal), parent) for parent in parents]
             # A warm start may tighten scalar bounds; preserve temporal history.
@@ -320,10 +341,10 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
         radius = if warm_start_from !== nothing && options.initial_radius != saved.options.initial_radius
             options.initial_radius
         else
-            saved.accepted ? saved.next_radius : saved.radius
+            advance_saved ? saved.next_radius : saved.radius
         end
-        first_stage = saved.stage + (saved.accepted ? 1 : 0)
-        warm_start_from !== nothing && !saved.accepted && execution.progress &&
+        first_stage = saved.stage + (advance_saved ? 1 : 0)
+        warm_start_from !== nothing && !advance_saved && execution.progress &&
             println(stderr,"Warm start: retrying unaccepted horizon ",saved.horizon)
         survivors = saved.survivors
         warm_start_from !== nothing && first_stage > length(options.horizons) &&
@@ -334,6 +355,7 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
         selected_optimizer === :bayesian ? " (adaptive batch size $adaptive_batch_size)" : "")
     for (stage, horizon) in enumerate(options.horizons)
         stage < first_stage && continue
+        _reset_checkpoint_counts!(evaluator)
         active_parameters = _active_parameters(parameters, temporal, horizon; refit_previous_intervals)
         parents = [_constrain_temporal!(copy(parent), temporal, horizon, temporal_controls;
                                        refit_previous_intervals) for parent in parents]
@@ -345,6 +367,15 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
         round_evaluations = Vector{Candidate}[]
         survivors = Candidate[]
         archive = Candidate[]
+        assessments = IdDict{Candidate,NamedTuple}()
+        allow_provisional = policy !== nothing && !previous_provisional && stage < length(options.horizons) &&
+                            options.horizons[stage+1] - horizon <= policy.max_provisional_days
+        assessment(candidate) = get!(assessments, candidate) do
+            _candidate_checkpoint(evaluator, candidate, seeds, options.score_tolerance; allow_provisional)
+        end
+        rank = enforce ? (c -> _checkpoint_rank(assessment(c))) : (c -> c.score)
+        confirmed(c) = enforce ? isfinite(c.score) && assessment(c).decision === :confirmed :
+                                 options.score_tolerance !== nothing && c.score <= options.score_tolerance
         encode = selected_optimizer === :bayesian ? _bayesian_encoder(parameters, active_parameters, temporal, horizon) : nothing
         regularizer = (values, day) -> _temporal_penalty(values, temporal, day, temporal_controls).total
         for round in 1:options.max_rounds_per_horizon
@@ -363,7 +394,7 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
                 refine && (budget += length(parents) * options.trials_per_survivor)
                 _run_bayesian_round!(archive, evaluate, encode, propose_random, propose_local, rng, parents;
                     budget, random_count, batch_size=adaptive_batch_size, survivor_count=options.survivors,
-                    tolerance=options.score_tolerance)
+                    tolerance=options.score_tolerance, stop_when=confirmed)
             else
                 proposals = copy(parents)
                 append!(proposals, (propose_random() for _ in 1:random_count))
@@ -377,24 +408,35 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
                 evaluate(proposals)
             end
             push!(round_evaluations, candidates)
-            eligible = filter(c -> isfinite(c.score), selected_optimizer === :bayesian ? archive : candidates)
+            enforce && selected_optimizer !== :bayesian && append!(archive, candidates)
+            eligible = filter(c -> isfinite(c.score), enforce || selected_optimizer === :bayesian ? archive : candidates)
             isempty(eligible) && continue
-            survivors = _select(eligible, options.survivors, options.min_separation, active_parameters)
+            if enforce
+                best_decision = assessment(argmin(rank, eligible)).decision
+                eligible = unique(c -> c.values, filter(c -> assessment(c).decision === best_decision, eligible))
+            end
+            survivors = _select(eligible, options.survivors, options.min_separation, active_parameters; by=rank)
             parents = [copy(candidate.values) for candidate in survivors]
-            options.score_tolerance !== nothing &&
-                first(survivors).score <= options.score_tolerance && break
+            confirmed(first(survivors)) && break
         end
         met = !isempty(survivors) &&
             (options.score_tolerance === nothing || first(survivors).score <= options.score_tolerance)
-        accepted = !isempty(survivors) && (met || !options.require_tolerance)
+        best_assessment = policy === nothing || isempty(survivors) ? nothing : assessment(first(survivors))
+        accepted = enforce ? best_assessment !== nothing && best_assessment.decision === :confirmed :
+                             !isempty(survivors) && (met || !options.require_tolerance)
+        provisional = enforce && best_assessment !== nothing && best_assessment.decision === :provisional
+        advance = accepted || provisional
         stage_status = if isempty(survivors)
             :all_evaluations_failed
+        elseif enforce
+            best_assessment.decision
         elseif options.score_tolerance === nothing
             :completed
         else
             met ? :tolerance_met : :above_tolerance
         end
         next_radius = max(radius * options.radius_decay, 1e-4)
+        checkpoint_name = "stage_$(lpad(stage, 3, '0'))_day_$(horizon)"
         state = (schema_version=1, stage=stage, horizon=horizon, radius=radius,
                  next_radius=next_radius, rng=deepcopy(rng), rounds=rounds,
                  replicate_seeds=seeds, status=stage_status, tolerance_met=met, accepted=accepted,
@@ -402,26 +444,46 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
                  scoring=scoring, refit_previous_intervals=refit_previous_intervals,
                  optimizer=selected_optimizer, bayesian_batch_size=adaptive_batch_size,
                  survivors=survivors, options=options, parameters=parameters)
+        if policy !== nothing
+            enforce && accepted && (last_confirmed = checkpoint_name * ".jls")
+            state = merge(state, (; checkpoint_policy=policy_key, adaptive_assessment=best_assessment,
+                                   provisional, previous_provisional, last_confirmed))
+        end
         isempty(survivors) && (state = merge(state, (; retry_parents=stage_parents)))
         isempty(temporal) || (state = merge(state, (temporal=temporal,temporal_controls=temporal_controls,
             temporal_interval_policy=TEMPORAL_INTERVAL_POLICY)))
         warm_start_from === nothing || (state = merge(state, (warm_start_from=abspath(warm_start_from),)))
-        _save_checkpoint(joinpath(options.checkpoint_dir,
-                                  "stage_$(lpad(stage, 3, '0'))_day_$(horizon).jls"), state)
+        _save_checkpoint(joinpath(options.checkpoint_dir, checkpoint_name * ".jls"), state)
+        if policy !== nothing
+            finite_candidates = [c for candidates in round_evaluations for c in candidates if isfinite(c.score)]
+            decisions = [assessment(c).decision for c in finite_candidates]
+            _write_json(joinpath(options.checkpoint_dir, checkpoint_name * ".json"),
+                (; horizon, policy=policy_key, status=stage_status, accepted, provisional, last_confirmed,
+                   finite_candidates=length(finite_candidates),
+                   decisions=Dict(String(d) => count(==(d), decisions) for d in (:confirmed, :provisional, :refit)),
+                   selected=best_assessment))
+        end
         if execution.progress
             best_score = isempty(survivors) ? "unavailable" : string(first(survivors).score)
-            println(stderr, "day=$horizon status=$stage_status accepted=$accepted best_score=$best_score")
+            println(stderr, "day=$horizon status=$stage_status advance=$advance best_score=$best_score")
         end
-        if !accepted
+        if !advance
             if isempty(survivors)
                 hint = _evaluation_failure_hint(evaluator, horizon)
-                isempty(hint) && (options.score_tolerance === nothing || !options.require_tolerance) && return survivors
+                !enforce && isempty(hint) && (options.score_tolerance === nothing || !options.require_tolerance) && return survivors
                 error("All candidate evaluations failed at day $horizon; checkpoint saved. " *
                       "No candidate met the minimum successful replicate count." * hint)
+            end
+            if enforce
+                recovery = last_confirmed === nothing ? "No earlier stage was confirmed." :
+                           "Last confirmed checkpoint: $last_confirmed."
+                error("Adaptive checkpoint requires refitting at day $horizon after $rounds rounds. " *
+                      "See $checkpoint_name.json. $recovery")
             end
             error("Score tolerance $(options.score_tolerance) not reached at day $horizon " *
                   "after $rounds rounds (best=$(first(survivors).score)); checkpoint saved")
         end
+        previous_provisional = provisional
         radius = next_radius
     end
 

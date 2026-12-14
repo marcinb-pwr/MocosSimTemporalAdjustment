@@ -19,6 +19,11 @@ if length(ARGS) == 2
     println("Evaluate base candidate: ", !isempty(fit.initial))
     println("Threads per launcher: ", fit.evaluator.config.threads)
     println("Recent scoring: ", fit.evaluator.scoring)
+    if fit.checkpoint_policy !== nothing
+        println("Adaptive checkpoints: ", fit.checkpoint_policy.mode)
+        println("Cumulative anchors: ", fit.checkpoint_policy.anchors)
+        println("Bias review window: ", fit.checkpoint_policy.window_days, " days")
+    end
     println("Temporal fitting: ", isempty(fit.temporal) ? "disabled" : "enabled")
     isempty(fit.temporal) || println("Temporal constraints: ",fit.temporal_controls)
     isempty(fit.temporal) || println("Temporal interval policy: ",MocosSimTemporalAdjustment.TEMPORAL_INTERVAL_POLICY)

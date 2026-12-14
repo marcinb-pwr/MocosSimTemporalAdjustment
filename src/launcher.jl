@@ -188,16 +188,21 @@ struct LauncherEvaluator
     targets::Vector{MetricTarget}
     smoothing_days::Int
     scoring::ScoringOptions
+    checkpoint_policy::Union{Nothing,AdaptiveCheckpoints}
+    checkpoint_counts::Dict{Tuple{Int,Int,Dict{Symbol,Float64}},CheckpointCounts}
     active_processes::IdDict{Task,Any}
     active_slurm_jobs::Dict{String,SlurmOptions}
 end
 
 function LauncherEvaluator(config::LauncherConfig, parameter_paths::AbstractDict,
                            targets::Vector{MetricTarget}; smoothing_days::Int=7,
-                           scoring::ScoringOptions=ScoringOptions(), integer_parameters=Symbol[])
+                           scoring::ScoringOptions=ScoringOptions(), integer_parameters=Symbol[],
+                           checkpoint_policy::Union{Nothing,AdaptiveCheckpoints}=nothing)
     smoothing_days > 0 || throw(ArgumentError("smoothing_days must be positive"))
     !isempty(targets) && allunique(t.name for t in targets) ||
         throw(ArgumentError("provide at least one target, with unique metric names"))
+    checkpoint_policy === nothing || all(in(t.name for t in targets), keys(checkpoint_policy.limits)) ||
+        throw(ArgumentError("adaptive count limits must name configured targets"))
     base = JSON.parsefile(config.base_config)
     for key in ("population_path", "stop_simulation_threshold", "transmission_probabilities",
                 "mild_detection_prob", "contact_tracing", "imported_cases", "initial_conditions")
@@ -222,14 +227,32 @@ function LauncherEvaluator(config::LauncherConfig, parameter_paths::AbstractDict
     end
     integers = Set(Symbol.(integer_parameters))
     issubset(integers, Set(keys(paths))) || throw(ArgumentError("unknown integer parameter"))
-    LauncherEvaluator(config, base, paths, integers, targets, smoothing_days, scoring,
+    LauncherEvaluator(config, base, paths, integers, targets, smoothing_days, scoring, checkpoint_policy,
+                      Dict{Tuple{Int,Int,Dict{Symbol,Float64}},CheckpointCounts}(),
                       IdDict{Task,Any}(), Dict{String,SlurmOptions}())
 end
 
 function _with_launcher_config(evaluator::LauncherEvaluator, config::LauncherConfig)
     LauncherEvaluator(config, evaluator.base, evaluator.parameter_paths, evaluator.integer_parameters,
-                      evaluator.targets, evaluator.smoothing_days, evaluator.scoring,
+                      evaluator.targets, evaluator.smoothing_days, evaluator.scoring, evaluator.checkpoint_policy,
+                      empty(evaluator.checkpoint_counts),
                       IdDict{Task,Any}(), Dict{String,SlurmOptions}())
+end
+
+_checkpoint_policy(evaluator::LauncherEvaluator) = evaluator.checkpoint_policy
+_reset_checkpoint_counts!(evaluator::LauncherEvaluator) = empty!(evaluator.checkpoint_counts)
+
+function _candidate_checkpoint(evaluator::LauncherEvaluator, candidate, seeds, nominal;
+                               allow_provisional::Bool=false)
+    successful = findall(isfinite, candidate.replicate_scores)
+    paired_seeds = seeds[successful]
+    evidence = [evaluator.checkpoint_counts[(candidate.horizon, seed, candidate.values)]
+                for seed in paired_seeds]
+    policy = evaluator.checkpoint_policy
+    windows = _checkpoint_windows(policy, candidate.horizon)
+    result = _assess_checkpoint(policy, windows, evidence, candidate.replicate_scores[successful],
+                                candidate.score, nominal; allow_provisional)
+    merge(result, (; replicate_seeds=paired_seeds))
 end
 
 _checkpoint_scoring(evaluator::LauncherEvaluator) =
@@ -309,11 +332,15 @@ end
 """Score the observed prefix and an optional recent window, averaged over trajectories."""
 function score_daily(path::AbstractString, targets::Vector{MetricTarget}, horizon::Int;
                      smoothing_days::Int=7, expected_trajectories::Int=1,
-                     report_dark_figure::Bool=false, scoring::ScoringOptions=ScoringOptions())
+                     report_dark_figure::Bool=false, scoring::ScoringOptions=ScoringOptions(),
+                     count_windows::Vector{CountWindow}=CountWindow[])
     horizon > 0 && smoothing_days > 0 && expected_trajectories > 0 ||
         throw(ArgumentError("horizon, smoothing_days and expected_trajectories must be positive"))
     isempty(targets) && throw(ArgumentError("at least one metric is required"))
+    all(w -> 1 <= w.first_day <= w.last_day <= horizon, count_windows) ||
+        throw(ArgumentError("count windows must lie within the scored horizon"))
     components = Dict{String,Any}()
+    counts = CheckpointCounts()
     recent_start = max(1, horizon - scoring.recent_days + 1)
     dark_figure = jldopen(path, "r") do file
         ids = sort!(filter(k -> tryparse(Int, k) !== nothing, collect(keys(file))); by=x -> parse(Int, x))
@@ -337,6 +364,7 @@ function score_daily(path::AbstractString, targets::Vector{MetricTarget}, horizo
             recent_losses = Float64[]
             recent_biases = Float64[]
             recent_count_errors = Float64[]
+            aggregate = isempty(count_windows) ? Float64[] : zeros(horizon)
             has_recent = scoring.recent_days > 0
             recent = searchsortedfirst(days, recent_start):length(days)
             recent_scale = scale
@@ -352,6 +380,7 @@ function score_daily(path::AbstractString, targets::Vector{MetricTarget}, horizo
                 raw isa AbstractVector && length(raw) >= horizon || error("short or malformed $(target.name) trajectory $id")
                 predicted = Float64.(raw[1:horizon])
                 all(x -> isfinite(x) && x >= 0, predicted) || error("invalid $(target.name) trajectory $id")
+                isempty(count_windows) || (aggregate .+= predicted)
                 residuals = [_smooth_at(predicted, day, smoothing_days) - observed[i] for (i, day) in enumerate(days)]
                 count_residuals = [predicted[day] - Float64(target.observed[day]) for day in days]
                 prefix_loss = sqrt(mean(abs2, residuals)) / scale
@@ -372,6 +401,8 @@ function score_daily(path::AbstractString, targets::Vector{MetricTarget}, horizo
                 end
                 push!(losses, loss)
             end
+            isempty(count_windows) ||
+                (counts[target.name] = _window_counts(target.observed, aggregate ./ length(ids), count_windows))
             component = Dict{String,Any}("score" => mean(losses), "prefix_score" => mean(prefix_losses),
                 "scale" => scale, "weight" => target.weight, "days" => days, "trajectory_scores" => losses,
                 "signed_mean_error" => mean(biases), "normalized_signed_bias" => mean(biases) / scale,
@@ -403,7 +434,8 @@ function score_daily(path::AbstractString, targets::Vector{MetricTarget}, horizo
     total_weight = sum(target.weight for target in targets)
     score = sum(target.weight * components[target.name]["score"] for target in targets) / total_weight
     prefix_score = sum(target.weight * components[target.name]["prefix_score"] for target in targets) / total_weight
-    report_dark_figure ? (; score, components, dark_figure, prefix_score) : (; score, components, prefix_score)
+    result = report_dark_figure ? (; score, components, dark_figure, prefix_score) : (; score, components, prefix_score)
+    isempty(count_windows) ? result : merge(result, (; count_windows=counts))
 end
 
 function _write_json(path, value)
@@ -525,15 +557,22 @@ end
 
 function (evaluator::LauncherEvaluator)(values, horizon, seed)
     _run_launcher(evaluator, values, horizon, seed) do report, daily_path
-        _score_launcher_output(evaluator, report, daily_path, horizon)
+        _score_launcher_output(evaluator, report, daily_path, horizon, values, seed)
     end
 end
 
-function _score_launcher_output(evaluator::LauncherEvaluator, report, daily_path, horizon)
+function _score_launcher_output(evaluator::LauncherEvaluator, report, daily_path, horizon, values, seed)
+    policy = evaluator.checkpoint_policy
+    windows = policy === nothing ? CountWindow[] : _checkpoint_windows(policy, horizon)
     result = score_daily(daily_path, evaluator.targets, horizon;
         smoothing_days=evaluator.smoothing_days,
         expected_trajectories=evaluator.config.num_trajectories,
-        report_dark_figure=true, scoring=evaluator.scoring)
+        report_dark_figure=true, scoring=evaluator.scoring, count_windows=windows)
+    if policy !== nothing
+        evaluator.checkpoint_counts[(horizon, seed, Dict{Symbol,Float64}(values))] = result.count_windows
+        report["count_windows"] = Dict(name => [merge(w, c) for (w,c) in zip(windows, counts)]
+                                      for (name, counts) in result.count_windows)
+    end
     report["metrics"] = result.components
     report["prefix_score"] = result.prefix_score
     dark_figure = Dict{String,Any}(String(key) => value for (key, value) in pairs(result.dark_figure))
@@ -586,7 +625,7 @@ function _score_slurm_run(evaluator::LauncherEvaluator, directory::AbstractStrin
         get(status, "status", "failed") == "completed" ||
             error(get(status, "error", "Slurm launcher failed"))
         isfile(daily_path) || error("launcher daily output is missing")
-        score = _score_launcher_output(evaluator, report, daily_path, horizon)
+        score = _score_launcher_output(evaluator, report, daily_path, horizon, values, seed)
         isfinite(score) || error("nonfinite score")
         report["score"] = score
         report["status"] = "completed"

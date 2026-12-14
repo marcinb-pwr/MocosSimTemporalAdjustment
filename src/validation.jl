@@ -19,18 +19,20 @@ the exploration profile's threshold. Replicate losses remain data-only.
 """
 function validate_launcher(path::AbstractString, checkpoint::AbstractString;
                            repetitions::Int=5, top_n::Int=3, seed::Int=2026,
-                           score_tolerance::Real=0.65)
+                           score_tolerance::Union{Nothing,Real}=nothing)
     repetitions>0 && top_n>0 || throw(ArgumentError("repetitions and top_n must be positive"))
+    fit = load_fit_config(path)
+    policy = fit.checkpoint_policy
+    score_tolerance = something(score_tolerance, policy === nothing ? 0.65 : fit.options.score_tolerance)
     isfinite(score_tolerance) && score_tolerance>=0 ||
         throw(ArgumentError("validation score_tolerance must be finite and nonnegative"))
-    fit = load_fit_config(path)
     saved = load_checkpoint(checkpoint)
     isequal(saved.parameters,fit.parameters) || throw(ArgumentError("validation parameters differ"))
     isequal(get(saved,:temporal,TemporalParameter[]),fit.temporal) ||
         throw(ArgumentError("validation temporal definitions differ"))
     isequal(get(saved,:temporal_controls,TemporalControls()),fit.temporal_controls) ||
         throw(ArgumentError("validation temporal constraints differ"))
-    training = sort(saved.survivors;by=c->c.score)
+    training = policy === nothing || policy.mode === :shadow ? sort(saved.survivors; by=c->c.score) : saved.survivors
     isempty(training) && throw(ArgumentError("checkpoint has no candidates"))
     training = training[1:min(top_n,length(training))]
     seeds = _validation_seeds(saved,repetitions,seed)
@@ -44,7 +46,12 @@ function validate_launcher(path::AbstractString, checkpoint::AbstractString;
     fit.execution.progress && println(stderr,"Validation: $(length(training)) candidates × $repetitions fresh seeds; horizon=$(saved.horizon)")
     validated = _evaluate_candidates(evaluator,getfield.(training,:values),saved.horizon,seeds,fit.execution;
         regularizer=(v,h)->_temporal_penalty(v,fit.temporal,h,fit.temporal_controls).total)
-    order = sortperm(getfield.(validated,:score))
+    assessments = [policy === nothing || !isfinite(c.score) ? nothing :
+                   _candidate_checkpoint(evaluator, c, seeds, score_tolerance) for c in validated]
+    enforce = policy !== nothing && policy.mode === :enforce
+    passes = [c.score <= score_tolerance && (!enforce || assessments[i].decision === :confirmed)
+              for (i,c) in enumerate(validated)]
+    order = sortperm(eachindex(validated); by=i -> (!passes[i], validated[i].score))
     finite_or_null(x) = isfinite(x) ? x : nothing
     rows = [Dict("validation_rank"=>rank,"training_rank"=>index,
         "training_score"=>finite_or_null(training[index].score),
@@ -56,7 +63,9 @@ function validate_launcher(path::AbstractString, checkpoint::AbstractString;
             std(validated[index].replicate_scores) : nothing),
         "temporal_regularization"=>Dict(String(k)=>v for (k,v) in pairs(
             _temporal_penalty(validated[index].values,fit.temporal,saved.horizon,fit.temporal_controls))),
-        "passed_tolerance"=>validated[index].score<=score_tolerance,
+        "passed_score_tolerance"=>validated[index].score<=score_tolerance,
+        "passed_tolerance"=>passes[index],
+        "adaptive_assessment"=>assessments[index],
         "values"=>Dict(String(k)=>v for (k,v) in validated[index].values))
         for (rank,index) in enumerate(order)]
     _write_json(joinpath(directory,"validation_result.json"),Dict(
@@ -73,5 +82,6 @@ function validate_launcher(path::AbstractString, checkpoint::AbstractString;
         _write_json(joinpath(directory,"best_config.json"),
             render_candidate(evaluator,first(ranked).values,saved.horizon,representative_seed))
     end
-    (directory=directory,candidates=ranked,replicate_seeds=seeds)
+    (directory=directory,candidates=ranked,replicate_seeds=seeds,
+     passed=any(passes), score_tolerance=score_tolerance)
 end

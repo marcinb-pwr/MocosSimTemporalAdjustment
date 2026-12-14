@@ -285,7 +285,7 @@ first seed, with little change in the data score. The recent dark figure
 mixes ascertainment, infection-to-detection lag and changing incidence.
 The change in that ratio alone gives little evidence about fit quality.
 
-## Proposed cumulative checkpoints and adaptive tolerance
+## Cumulative checkpoints and adaptive tolerance
 
 At each fit horizon, record the signed cumulative count error for cases and
 deaths separately. At selected checkpoints, also score the change in each
@@ -310,60 +310,137 @@ candidates by the size of their normalized phase errors. Recheck earlier
 accepted anchor limits whenever a candidate refits those periods.
 [Dec3 checkpoints](https://github.com/marcinb-pwr/dec3/tree/8323f1bfa9852e0ed8eedf0331047dd75cd2fe6a/checkpoints)
 
-For Dec14, start with days 120, 150, 210, 240 and 298 as cumulative
-checkpoints. They cover the first peak and decline, the second wave's rise
-and turning point, and the later low-incidence period. Use the existing
-0.40 score as the nominal target. Estimate count-error allowances per
-target and window from repeat runs and observation uncertainty, with
-absolute count floors and limits fixed before screening candidates.
+The two-year profile retains the early horizons through day 300, then
+fits at roughly 14-day intervals through day 730. Cumulative anchors
+at 120, 150, 210, 240 and 298 cover the first two waves and the low
+period where Dec3 stalled. Later anchors at 396, 480, 508, 606, 634, 704
+and 730 cover the late waves and troughs. Observed case peaks around
+days 449, 566 and 687 and death peaks around 454, 563 and 691 guided the
+placement. The baseline school calendar continues to come from `dec14.json`.
 
-- Confirm a stage when the nominal score and count-error limits pass.
-- Advance provisionally for one short checkpoint after a modest miss if
-  the carried error is within its limit and new bias is small or receding
-  across seeds. Retain the last confirmed checkpoint for a retry.
-- Refit the preceding intervals if a count-error limit is breached or
-  large same-sign bias persists across blocks. Track launcher failures
-  separately and retry the failed work on the same seeds.
+For each window and outcome, the gate compares the median absolute count
+error across successful seeds with a count allowance. The starting allowance
+is the largest of the configured fraction of the observed total, twice
+its square root, and the absolute count floor scaled by the square root
+of the window length relative to 14 days. The floor is at least 150 cases
+or 20 deaths in the bundled profile. These are exploratory bands. The
+hard limit is twice the allowance. Signed seed-level errors are reported
+alongside the magnitude, so opposing errors cannot cancel across seeds.
+
+- Confirm a stage when the 0.40 score and the cumulative, phase and recent
+  count allowances pass. A hard breach on either outcome or worsening
+  same-sign recent bias across a majority of seeds requires refitting.
+- Advance provisionally for one step of at most 14 days after a modest
+  miss if cumulative and phase errors are within their allowances and
+  recent bias is small or receding across seeds. The score allowance is
+  0.03 plus the robust spread across successful seed losses, capped at
+  0.08 above 0.40. A provisional stage cannot follow another provisional
+  stage or finish the day-730 fit. The checkpoint retains the last
+  confirmed stage for a retry.
+- Refine the previous interval alongside the active one. If the search
+  budget is exhausted, use the saved evidence to decide which period and
+  target need attention. Failed launcher evaluations have a separate status.
+
+In `shadow` mode the profile logs both decisions while using the nominal
+fit gate. Change `adaptive_checkpoints.mode` to `enforce` to apply the
+adaptive decision to search, resume and fresh-seed validation. A copy with
+`search.require_tolerance = false` in shadow mode can trace the decisions
+through the full fit even when the nominal score misses the target.
+Each `stage_*.json` records the selected candidate, limits, seed-level
+count errors and decision. The serialized checkpoint also retains the
+provisional status and last confirmed stage when enforcement is enabled.
+
+The archive audit rescores completed trajectories with the Dec14 data
+objective. It evaluates each candidate with its available archived seeds
+and does not simulate the sequence of provisional advances. The Dec3 audit
+flagged all 16 day-158 candidates and all 22 day-242 candidates for refitting.
+It counted the 22 day-298 timeouts separately. The Dec2 audit flagged all
+16 day-690 candidates for refitting. Use separate output paths to compare
+the audit under different count bands.
+
+```bash
+julia --project=. scripts/audit_checkpoints.jl experiments/dec14.toml /path/to/dec3 dec3-audit.json
+julia --project=. scripts/audit_checkpoints.jl experiments/dec14.toml /path/to/dec2-from-best-offline dec2-audit.json
+```
 
 The simulated infection-to-detection ratio fell from 3.71 in days 89–112
 to 2.94 in days 113–140 within the day-144 replay. Ascertainment depends on
 the infection-to-detection lag during a decline. Compare detections from the
 same infection cohort after follow-up, and constrain latent infection totals
 using independent serology or age-specific admissions and severity data.
-Evaluate the adaptive rule against longer, episode-based exports and fresh
-seeds before using it as a fit gate.
+The bundled profile starts in shadow mode while the launcher uses its
+latest-per-person export. Longer, episode-based exports and fresh seeds
+are needed to interpret cumulative case errors across horizons.
 
 ## Run and validate
 
 Use the [bundled Saxony setup](../README.md#set-up-the-bundled-saxony-profiles),
 including Julia 1.7.0, downloaded LFS inputs and both package environments.
-The profile ends at day 300 so the fit can be evaluated through the known
-failure before extending into the later waves. A reduced day-60 search on
-the initial Dec14 seed completed all nine launches and passed the gate at 0.389,
-with a median data score of 0.380 over three seeds.
+The profile ends at day 730. A reduced day-60 search on the initial Dec14
+seed completed all nine launches and passed the nominal gate at 0.389, with
+a median data score of 0.380 over three seeds.
+The day-730 adapter and fresh-seed validation pass with a launcher fixture.
+One Saxony control replay completed day 690 in about 14 minutes. The day-730
+control replay reached the 15-minute probe timeout. The bundled profile uses
+a longer timeout for the fit.
 
 ```bash
 julia --project=. scripts/fit_launcher.jl experiments/dec14.toml --check
 julia --project=. scripts/fit_launcher.jl experiments/dec14.toml
 julia --project=. scripts/validate_launcher.jl experiments/dec14.toml \
-  runs/dec14/checkpoints/stage_013_day_300.jls 5 3 0.40
+  runs/dec14/checkpoints/stage_*_day_730.jls 5 3
 ```
 
-Inspect the recent signed bias for each metric across validation seeds and
-check a later horizon with the configuration held fixed before extending the
-fit to day 730. If the run misses the gate with finite candidates, use
+Inspect the recent signed bias for each metric across validation seeds. If
+the run misses the gate with finite candidates, use
 `--warm-start` on the saved checkpoint to retry with a larger search budget.
 An empty stage checkpoint records its incoming candidates for a retry on
 the same seeds. For an empty archive checkpoint from an older version, use
 the preceding accepted checkpoint. Use separate output directories for
 alternative profiles.
 
+### Simulator state and storage
+
+The fit checkpoint contains the optimizer's candidates and seeds. A simulator
+checkpoint also contains the population state, event queue, RNG and callbacks.
+One compressed state saved at day 45 occupied 1.33 GiB in the Saxony test.
+The day-690 daily result occupied 0.41 MiB. Eight distinct histories at three
+seeds would take about 32 GiB per saved boundary at the measured state size.
+
+The pinned launcher restored the saved callback's day-60 stop time when
+asked to resume that state through day 74. Updating the restored callback's
+limits in a separate test checkout produced all 74 days. The infection,
+detection, death and hospitalization series matched a fresh run exactly,
+including when all three temporal modulations changed starting at day 60.
+For that short test, the fresh run took about 108 seconds and the resumed run
+about 125 seconds. This test did not measure the cost of saving or restoring
+a late checkpoint. [Launcher resume path](https://github.com/marcinb-pwr/MocosSimLauncher/blob/af4f6ccb020e9168825280d9583c947617f5d3d6/src/MocosSimLauncher.jl#L84-L90) · [Callback restoration](https://github.com/marcinb-pwr/MocosSimLauncher/blob/af4f6ccb020e9168825280d9583c947617f5d3d6/src/MocosSimLauncher.jl#L204-L222)
+
+Under a tight disk quota, keep daily results and consider reuse of completed
+evaluations for an identical configuration, horizon and seed. If temporary
+scratch space is available, a useful next measurement is one state shared by
+suffix runs for a single seed. At day 704, a candidate that refits the previous
+30-day interval may change parameters from day 660. The saved state must be
+strictly earlier than the first actual parameter change. A different seed or
+an earlier parameter change requires its own compatible state. Current fit
+stages sample new paired seeds, so cross-stage reuse also requires a paired
+training-seed policy with separate fresh-seed validation.
+
+Measure the time to the common boundary, plus the time to save and load it.
+If the state is already available, each suffix run gains only the time to the
+boundary minus the load time. If the state is created on demand, the prefix
+and write costs are paid once. For a wall-clock comparison, run the same
+candidate batch at the same concurrency and include disk contention during
+loads. Storage is useful only where the same prefix can serve several runs.
+
 ### Slurm
 
 Set `execution.backend = "slurm"` in the Dec14 profile and add account or
 partition options under `execution.slurm.sbatch_args` if required by the
-cluster. The initial request is one CPU, 6 GiB and 75 minutes per simulation,
-with at most three active tasks per array. The fit, launcher, inputs, depot
+cluster. The initial request is one CPU, 6 GiB and 4 hours 30 minutes per
+simulation, with a launcher timeout of 4 hours. An array task evaluates one
+candidate and seed, so three seeds can run concurrently. At most three
+tasks run per array with the bundled settings. The fit, launcher, inputs, depot
 and output paths must be shared between the controller and compute nodes.
 Submit the controller from the optimizer repository root.
 
@@ -376,4 +453,6 @@ The controller retains per-seed reports and logs after it exits. Julia records
 the launcher runtime and termination signal. Use the cluster's job accounting
 to measure elapsed time and peak RSS before scaling concurrency. Run the first
 array with a small horizon and candidate budget to verify the site's nested
-submission rules.
+submission rules. The controller's wall time depends on the number of stages
+it can complete in one allocation. Resume at the last accepted or provisional
+stage after an allocation ends, using the same profile settings.

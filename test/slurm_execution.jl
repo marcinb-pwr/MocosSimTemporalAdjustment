@@ -36,10 +36,12 @@ printf '90001\n'
 
         config = LauncherConfig(project_dir=project, base_config=seed_path,
             output_dir=joinpath(directory, "slurm-runs"), timeout_seconds=120.)
+        policy = MTA.AdaptiveCheckpoints(mode="enforce", anchors=[2], window_days=1,
+            limits=Dict("daily_detections" => MTA.CountLimit(relative=0.2, floor=1)))
         evaluator = LauncherEvaluator(config,
             Dict(:school => "transmission_probabilities.school"),
             [MetricTarget("daily_detections", fill(0.25, 2); scale=1.)];
-            smoothing_days=1)
+            smoothing_days=1, checkpoint_policy=policy)
         execution = ExecutionOptions(backend=:slurm, max_workers=2,
             slurm=SlurmOptions(submit_command=fake_sbatch, queue_command="/usr/bin/true",
                 cancel_command="/usr/bin/true", cpus_per_task=1, memory="2G",
@@ -49,6 +51,8 @@ printf '90001\n'
         proposals = [Dict(:school => value) for value in (0.25, 0.5)]
         candidates = MTA._evaluate_candidates(evaluator, proposals, 2, [37, 38], execution)
         @test getfield.(candidates, :score) ≈ [0.0, 0.25]
+        assessment = MTA._candidate_checkpoint(evaluator, first(candidates), [37, 38], 0.1)
+        @test assessment.decision === :confirmed && assessment.replicate_seeds == [37, 38]
         @test all(candidate.replicate_scores == fill(candidate.score, 2) for candidate in candidates)
         @test isempty(evaluator.active_slurm_jobs)
         evaluation_reports = String[]

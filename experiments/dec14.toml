@@ -1,4 +1,4 @@
-# Limit the first fit to the period where Dec3 lost the spring decline.
+# Fit the full two years, with closer horizons around observed turning points.
 # The seed JSON supplies the fixed Saxony school calendar and the school,
 # class, household and severity values for the fit.
 parameters = []
@@ -9,7 +9,7 @@ base_config = "dec14.json"
 output_dir = "../runs/dec14"
 threads = 1
 num_trajectories = 1
-timeout_seconds = 3600.0
+timeout_seconds = 14400.0
 compiled_modules = true
 write_summary = false
 
@@ -23,7 +23,7 @@ progress_interval_seconds = 30.0
 [execution.slurm]
 cpus_per_task = 1
 memory = "6G"
-time_limit = "01:15:00"
+time_limit = "04:30:00"
 poll_interval_seconds = 10.0
 
 [temporal_constraints]
@@ -34,7 +34,11 @@ reversal_weight = 0.02
 [search]
 optimizer = "bayesian"
 bayesian_batch_size = 6
-horizons = [60, 90, 120, 150, 180, 210, 224, 240, 254, 270, 284, 298, 300]
+horizons = [
+  60, 90, 120, 150, 180, 210, 224, 240, 254, 270, 284, 298, 300,
+  312, 326, 340, 354, 368, 382, 396, 410, 424, 438, 450, 466, 480, 494, 508,
+  522, 536, 550, 564, 578, 592, 606, 620, 634, 648, 662, 676, 690, 704, 718, 730,
+]
 include_base_candidate = true
 refit_previous_intervals = 1
 survivors = 6
@@ -49,6 +53,25 @@ initial_radius = 0.14
 radius_decay = 1.0
 min_separation = 0.03
 seed = 42
+
+[adaptive_checkpoints]
+# Compare the decisions against the nominal fit first. Switch to enforce to use the adaptive gate.
+mode = "shadow"
+anchors = [120, 150, 210, 240, 298, 396, 480, 508, 606, 634, 704, 730]
+window_days = 14
+max_provisional_days = 14
+score_slack = 0.03
+max_score_slack = 0.08
+hard_multiplier = 2.0
+minimum_coverage = 0.90
+
+[adaptive_checkpoints.limits.daily_detections]
+relative = 0.20
+floor = 150
+
+[adaptive_checkpoints.limits.daily_deaths]
+relative = 0.25
+floor = 20
 
 [scoring]
 smoothing_days = 7

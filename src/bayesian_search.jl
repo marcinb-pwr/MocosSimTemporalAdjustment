@@ -75,7 +75,8 @@ function _bayesian_proposal_batch(archive, encode, propose_random, propose_local
 end
 
 function _run_bayesian_round!(archive, evaluate, encode, propose_random, propose_local, rng, parents;
-                              budget, random_count, batch_size, survivor_count, tolerance)
+                              budget, random_count, batch_size, survivor_count, tolerance,
+                              stop_when=c -> tolerance !== nothing && c.score <= tolerance)
     candidates = Candidate[]
     if isempty(archive)
         warmup = min(random_count, max(2, min(batch_size, random_count ÷ 2)))
@@ -84,7 +85,7 @@ function _run_bayesian_round!(archive, evaluate, encode, propose_random, propose
         append!(archive, candidates)
     end
     while length(candidates) < budget
-        tolerance !== nothing && any(c -> c.score <= tolerance, archive) && break
+        any(stop_when, archive) && break
         count = min(batch_size, budget - length(candidates))
         proposals = _bayesian_proposal_batch(archive, encode, propose_random, propose_local,
                                               rng, count, survivor_count)
