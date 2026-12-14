@@ -357,6 +357,26 @@ report retains the original control. A result of `insufficient_pairs`
 signals failed or missing evaluations and exits the controller with
 status 1.
 
+After an interruption, pass the previous run directory to `--resume`.
+Use the same profile, mode, launcher and simulator inputs. The check lists
+which screening horizons have complete batches of matching records and how
+many new simulations may be needed.
+
+```bash
+julia --startup-file=no --project=. scripts/search_starting_point.jl \
+  experiments/dec14_start.toml --wide --resume runs/dec14-start/PREVIOUS_RUN --check
+```
+
+Add the same `--resume` argument to the controller's Slurm command. It
+reschedules incomplete batches in a new run directory. For complete
+batches with some successful evaluations, it re-scores their saved daily
+outputs and retains recorded failures. Reused reports reference the original
+outputs. Keep the previous run directory for subsequent resumptions.
+
+The controller retries transient `squeue` socket timeouts while collecting
+worker reports. After five consecutive retries, a further timeout stops the
+controller and triggers array cancellation.
+
 ## Cumulative checkpoints and adaptive tolerance
 
 At each fit horizon, record the signed cumulative count error for cases and

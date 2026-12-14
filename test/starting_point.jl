@@ -53,6 +53,35 @@
         @test selected["household_params"] == seed["household_params"]
         @test load_fit_config(result.fit_profile).evaluator.base == selected
 
+        interrupted = joinpath(directory, "interrupted")
+        mkpath(joinpath(interrupted, "screen"))
+        cp(joinpath(result.directory, "screen", "day_2"), joinpath(interrupted, "screen", "day_2"))
+        cp(joinpath(result.directory, "validation"), joinpath(interrupted, "validation"))
+        partial_output = mkpath(joinpath(interrupted, "screen", "day_4", "interrupted-worker"))
+        original_day_4 = joinpath(result.directory, "screen", "day_4")
+        example = first(readdir(original_day_4; join=true))
+        cp(joinpath(example, "config_candidate.json"), joinpath(partial_output, "config_candidate.json"))
+
+        validation_day = joinpath(interrupted, "validation", "day_6")
+        failed = first(directory for directory in readdir(validation_day; join=true)
+            if JSON.parsefile(joinpath(directory, "evaluation.json"))["seed"] == first(plan.screen_seeds))
+        failed_report = JSON.parsefile(joinpath(failed, "evaluation.json"))
+        failed_report["status"] = "failed"
+        failed_report["score"] = nothing
+        MTA._write_json(joinpath(failed, "evaluation.json"), failed_report)
+
+        preflight = search_starting_point(path; check=true, resume_from=interrupted)
+        @test preflight.validation_seeds == plan.validation_seeds
+        resumed = search_starting_point(path; resume_from=interrupted)
+        @test resumed.status == result.status
+        resumed_report = JSON.parsefile(joinpath(resumed.directory, "starting_point_result.json"))
+        @test resumed_report["reused_simulations"] == 14
+        @test resumed_report["scheduled_simulations"] == 4
+        @test resumed_report["resume_from"] == interrupted
+        @test JSON.parsefile(resumed.seed_path) == selected
+        @test isempty(filter(endswith(".jld2"),
+            readdir(joinpath(resumed.directory, "screen", "day_2", "reused", "1"))))
+
         raw["starting_point"]["validation_repetitions"] = 2
         open(io -> TOML.print(io, raw), path, "w")
         @test_throws ArgumentError search_starting_point(path; check=true)

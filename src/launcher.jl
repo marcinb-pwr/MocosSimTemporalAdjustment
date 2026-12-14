@@ -651,6 +651,10 @@ function _slurm_array_active(options::SlurmOptions, jobid::String)
     if !success(process)
         detail = strip(String(take!(errors)))
         occursin("Invalid job id specified", detail) && return false
+        if occursin("Socket timed out", detail)
+            @warn "Slurm queue query timed out" jobid detail
+            return nothing
+        end
         error("squeue failed for Slurm array $jobid: $detail")
     end
     !isempty(strip(String(take!(output))))
@@ -770,6 +774,7 @@ function _evaluate_candidates_slurm(evaluator, proposals, horizon, seeds, execut
     try
         execution.progress && println(stderr, "day=$horizon round=$round/$max_rounds slurm_jobid=$jobid")
         deadline = time() + slurm.wait_timeout_seconds
+        queue_timeouts = 0
         while !all(seen)
             collect_ready!()
             all(seen) && break
@@ -782,7 +787,12 @@ function _evaluate_candidates_slurm(evaluator, proposals, horizon, seeds, execut
                 fail_pending!("Slurm candidate array exceeded wait_timeout_seconds")
                 break
             end
-            if !_slurm_array_active(slurm, jobid)
+            active = _slurm_array_active(slurm, jobid)
+            if active === nothing
+                queue_timeouts += 1
+                queue_timeouts <= 5 ||
+                    error("squeue timed out repeatedly for Slurm array $jobid")
+            elseif !active
                 collect_ready!()
                 if !all(seen)
                     sleep(min(max(slurm.poll_interval_seconds, 1.0), 5.0))
@@ -790,6 +800,8 @@ function _evaluate_candidates_slurm(evaluator, proposals, horizon, seeds, execut
                 end
                 all(seen) || fail_pending!("Slurm array ended without a worker status artifact")
                 break
+            else
+                queue_timeouts = 0
             end
             sleep(slurm.poll_interval_seconds)
         end

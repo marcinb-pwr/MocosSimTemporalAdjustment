@@ -17,6 +17,12 @@ printf '90001;fixture-cluster\n'
         write(fake_squeue, raw"""#!/usr/bin/env bash
 set -eu
 [ "$*" = "-h -j 90001 -o %i" ]
+marker="$(dirname "$0")/queue-timeout"
+if [ ! -e "$marker" ]; then
+  touch "$marker"
+  printf '%s\n' 'slurm_load_jobs error: Socket timed out on send/recv operation' >&2
+  exit 1
+fi
 mapfile -t submit_args < "$(dirname "$0")/submitted-args"
 set -- "${submit_args[@]}"
 array=""
@@ -61,6 +67,7 @@ printf '90001_0\n'
                 wait_timeout_seconds=60.))
         proposals = [Dict(:school => value) for value in (0.25, 0.5)]
         candidates = MTA._evaluate_candidates(evaluator, proposals, 2, [37, 38], execution)
+        @test isfile(joinpath(directory, "queue-timeout"))
         @test getfield.(candidates, :score) ≈ [0.0, 0.25]
         assessment = MTA._candidate_checkpoint(evaluator, first(candidates), [37, 38], 0.1)
         @test assessment.decision === :confirmed && assessment.replicate_seeds == [37, 38]

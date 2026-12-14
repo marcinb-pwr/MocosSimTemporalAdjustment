@@ -1,11 +1,18 @@
 using MocosSimTemporalAdjustment
 
-usage = "Usage: julia --project=. scripts/search_starting_point.jl START.toml [--wide] [--check]"
+usage = "Usage: julia --project=. scripts/search_starting_point.jl START.toml [--wide] [--resume RUN_DIR] [--check]"
 isempty(ARGS) && error(usage)
 flags = ARGS[2:end]
+resume_from = nothing
+resume_index = findfirst(==("--resume"), flags)
+if resume_index !== nothing
+    resume_index < length(flags) && !startswith(flags[resume_index+1], "--") || error(usage)
+    resume_from = flags[resume_index+1]
+    deleteat!(flags, resume_index:resume_index+1)
+end
 allunique(flags) && all(in(("--wide", "--check")), flags) || error(usage)
 check = "--check" in flags
-result = search_starting_point(ARGS[1]; wide="--wide" in flags, check)
+result = search_starting_point(ARGS[1]; wide="--wide" in flags, check, resume_from)
 if !check
     println("Result: ", result.status)
     if result.seed_path !== nothing
