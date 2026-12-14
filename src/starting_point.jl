@@ -170,20 +170,66 @@ function _starting_comparison(plan, reports, values, seeds, horizon, minimum_pai
        median_delta=enough_pairs ? median(filter(!isnothing, deltas)) : nothing, count_errors)
 end
 
+_starting_report_values(report) =
+    Dict(Symbol(k) => Float64(v) for (k,v) in report["fitted_parameters"])
+
 function _starting_reports(directory)
     reports = Dict{Tuple{Int,Dict{Symbol,Float64}},Dict{String,Any}}()
     for (root, _, files) in walkdir(directory)
         "evaluation.json" in files || continue
         report = JSON.parsefile(joinpath(root, "evaluation.json"))
         report["status"] == "completed" || continue
-        values = Dict(Symbol(k) => Float64(v) for (k,v) in report["fitted_parameters"])
+        values = _starting_report_values(report)
         reports[(report["seed"], values)] = report
     end
     reports
 end
 
+function _starting_saved_batch(evaluator, directory, proposals, day, seeds)
+    isdir(directory) || return nothing
+    pending = Set((seed, values) for values in proposals for seed in seeds)
+    saved = NamedTuple[]
+    for (root, _, files) in walkdir(directory)
+        "evaluation.json" in files || continue
+        report = try
+            JSON.parsefile(joinpath(root, "evaluation.json"))
+        catch err
+            err isa ErrorException || rethrow()
+            continue
+        end
+        report["horizon"] == day && report["status"] in ("completed", "failed") || continue
+        seed, values = report["seed"], _starting_report_values(report)
+        key = (seed, values)
+        key in pending || continue
+        source = get(report, "reused_from", root)
+        config = joinpath(source, "config_candidate.json")
+        isfile(config) && JSON.parsefile(config) == render_candidate(evaluator, values, day, seed) ||
+            continue
+        report["status"] == "completed" && !isfile(joinpath(source, "output_daily.jld2")) &&
+            continue
+        push!(saved, (; report, source, values, seed))
+        delete!(pending, key)
+    end
+    isempty(pending) && any(run -> run.report["status"] == "completed", saved) ? saved : nothing
+end
+
+function _write_reused_starting_reports(evaluator, output, saved, day)
+    for (index, run) in enumerate(saved)
+        report = run.report
+        if report["status"] == "completed"
+            daily = joinpath(run.source, "output_daily.jld2")
+            score = _score_launcher_output(evaluator, report, daily, day, run.values, run.seed)
+            isfinite(score) || error("Nonfinite score while reading saved result $daily")
+            report["score"] = score
+        end
+        report["reused_from"] = run.source
+        directory = mkpath(joinpath(output, "reused", string(index)))
+        _write_json(joinpath(directory, "evaluation.json"), report)
+    end
+end
+
 function _starting_stage(plan, indices, horizons, seeds, minimum_pairs, directory;
-                         screen_directory=nothing)
+                         screen_directory=nothing, previous_directory=nothing)
     proposals = plan.proposals[indices]
     base = plan.fit.evaluator
     by_day = map(horizons) do day
@@ -194,22 +240,33 @@ function _starting_stage(plan, indices, horizons, seeds, minimum_pairs, director
         evaluator = _with_launcher_config(base, config)
         reuse_screen = screen_directory !== nothing && day in plan.screen_horizons
         run_seeds = reuse_screen ? plan.fresh_seeds : seeds
-        _evaluate_candidates(evaluator, proposals, day, run_seeds, plan.fit.execution;
-                             min_successful_replicates=min(minimum_pairs, length(run_seeds)))
+        saved = previous_directory === nothing ? nothing :
+            _starting_saved_batch(evaluator, joinpath(previous_directory, "day_$day"),
+                                  proposals, day, run_seeds)
+        if saved === nothing
+            _evaluate_candidates(evaluator, proposals, day, run_seeds, plan.fit.execution;
+                                 min_successful_replicates=min(minimum_pairs, length(run_seeds)))
+        else
+            completed = count(run -> run.report["status"] == "completed", saved)
+            println("day=$day reused=$(length(saved)) completed=$completed failed=$(length(saved)-completed)")
+            _write_reused_starting_reports(evaluator, output, saved, day)
+        end
         reports = _starting_reports(output)
         if reuse_screen
             merge!(reports, _starting_reports(joinpath(screen_directory, "day_$day")))
         end
         required_seeds = screen_directory === nothing ? Int[] : plan.fresh_seeds
-        [_starting_comparison(plan, reports, values, seeds, day, minimum_pairs; required_seeds)
-         for values in proposals]
+        evidence = [_starting_comparison(plan, reports, values, seeds, day, minimum_pairs; required_seeds)
+                    for values in proposals]
+        (; evidence, reused=saved === nothing ? 0 : length(saved))
     end
-    [begin
-        evidence = [day[i] for day in by_day]
+    candidates = [begin
+        evidence = [day.evidence[i] for day in by_day]
         complete = all(e -> e.enough_pairs, evidence)
         (; index, values=proposals[i], evidence, complete,
            average_delta=complete ? mean(e.median_delta for e in evidence) : nothing)
      end for (i, index) in enumerate(indices)]
+    (; candidates, reused=sum(d -> d.reused, by_day))
 end
 
 _starting_regression(plan, evidence) =
@@ -260,10 +317,21 @@ end
 """Screen joint scalar changes and validate shortlisted starting points with at most three seeds.
 
 Use `wide=true` to apply the sampling and resource overrides in `[starting_point.wide]`.
+Use `resume_from` to reuse fully recorded batches from a previous run with
+matching candidate configurations.
 """
-function search_starting_point(path::AbstractString; check::Bool=false, wide::Bool=false)
+function search_starting_point(path::AbstractString; check::Bool=false, wide::Bool=false,
+                               resume_from::Union{Nothing,AbstractString}=nothing)
     plan = _starting_point_plan(path; wide)
     fit = plan.fit
+    previous_screen = nothing
+    previous_validation = nothing
+    if resume_from !== nothing
+        resume_from = abspath(resume_from)
+        previous_screen = joinpath(resume_from, "screen")
+        isdir(previous_screen) || throw(ArgumentError("missing screen directory in $resume_from"))
+        previous_validation = joinpath(resume_from, "validation")
+    end
     println("Screen evaluates $(length(plan.proposals)) configurations including control × ",
         "$(length(plan.screen_seeds)) paired seeds × $(length(plan.screen_horizons)) horizons ",
         "$(plan.screen_horizons) = $(plan.max_screen) simulations")
@@ -277,24 +345,43 @@ function search_starting_point(path::AbstractString; check::Bool=false, wide::Bo
             "$(plan.validation_tasks) per validation horizon, with at most $workers active tasks")
     end
     println("Maximum $(plan.max_screen + plan.max_validation) simulations on the ", fit.execution.backend, " backend")
-    check && return plan
+    if check
+        if previous_screen !== nothing
+            reused_screen = 0
+            for day in plan.screen_horizons
+                saved = _starting_saved_batch(fit.evaluator, joinpath(previous_screen, "day_$day"),
+                                             plan.proposals, day, plan.screen_seeds)
+                if saved === nothing
+                    println("day=$day will run $(plan.screen_tasks) screening simulations")
+                else
+                    println("day=$day will reuse $(length(saved)) screening results")
+                    reused_screen += length(saved)
+                end
+            end
+            println("Up to $(plan.max_screen + plan.max_validation - reused_screen) new simulations after screening reuse")
+        end
+        return plan
+    end
 
     prefix = wide ? "start_wide_" : "start_"
     directory = mktempdir(mkpath(fit.evaluator.config.output_dir); prefix, cleanup=false)
     println("Starting point reports in ", directory)
     screen_directory = joinpath(directory, "screen")
     screen = _starting_stage(plan, collect(eachindex(plan.proposals)), plan.screen_horizons,
-        plan.screen_seeds, plan.screen_pairs, screen_directory)
-    shortlist = filter(r -> r.complete, screen[2:end])
+        plan.screen_seeds, plan.screen_pairs, screen_directory; previous_directory=previous_screen)
+    shortlist = filter(r -> r.complete, screen.candidates[2:end])
     sort!(shortlist; by=r -> (any(e -> _starting_regression(plan, e), r.evidence), r.average_delta))
     resize!(shortlist, min(length(shortlist), fit.options.survivors))
     _write_json(joinpath(directory, "screen_result.json"),
-        (; seeds=plan.screen_seeds, minimum_pairs=plan.screen_pairs, candidates=screen,
+        (; seeds=plan.screen_seeds, minimum_pairs=plan.screen_pairs, candidates=screen.candidates,
            finalists=getfield.(shortlist, :index)))
 
-    validation = isempty(shortlist) ? [] :
+    validation_stage = isempty(shortlist) ? (; candidates=[], reused=0) :
         _starting_stage(plan, vcat(1, getfield.(shortlist, :index)), plan.validation_horizons,
-            plan.validation_seeds, plan.validation_pairs, joinpath(directory, "validation"); screen_directory)
+            plan.validation_seeds, plan.validation_pairs, joinpath(directory, "validation");
+            screen_directory, previous_directory=previous_validation)
+    validation = validation_stage.candidates
+    reused_simulations = screen.reused + validation_stage.reused
     winners = filter(r -> r.index != 1 && _starting_validated(plan, r), validation)
     sort!(winners; by=r -> (r.evidence[end-1].median_delta, r.average_delta))
     winner = isempty(winners) ? nothing : first(winners)
@@ -313,10 +400,12 @@ function search_starting_point(path::AbstractString; check::Bool=false, wide::Bo
         fit_profile = _starting_fit_profile(plan, directory, seed_path)
     end
     _write_json(joinpath(directory, "starting_point_result.json"),
-        (; status, profile=abspath(path), wide, baseline=fit.evaluator.config.base_config,
+        (; status, profile=abspath(path), wide, resume_from, baseline=fit.evaluator.config.base_config,
            selected_index=winner === nothing ? 1 : winner.index, seed_path, fit_profile,
            planned_simulations=plan.max_screen + plan.max_validation,
-           scheduled_simulations=plan.max_screen + length(validation) * plan.validation_runs_per_candidate,
+           scheduled_simulations=plan.max_screen + length(validation) * plan.validation_runs_per_candidate -
+               reused_simulations,
+           reused_simulations,
            seeds=plan.validation_seeds, screen_seeds=plan.screen_seeds, fresh_seeds=plan.fresh_seeds,
            minimum_pairs=plan.validation_pairs,
            minimum_improving_seeds=plan.validation_majority,

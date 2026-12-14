@@ -7,8 +7,24 @@
     mktempdir() do directory
         project, seed_path, seed = fixture_project(directory)
         fake_sbatch = joinpath(directory, "sbatch-fixture")
+        fake_squeue = joinpath(directory, "squeue-fixture")
         write(fake_sbatch, raw"""#!/bin/sh
 set -eu
+printf '%s\n' "$@" > "$(dirname "$0")/submitted-args"
+printf '90001;fixture-cluster\n'
+""")
+        # The controller must poll Slurm before any worker status is available.
+        write(fake_squeue, raw"""#!/usr/bin/env bash
+set -eu
+[ "$*" = "-h -j 90001 -o %i" ]
+marker="$(dirname "$0")/queue-timeout"
+if [ ! -e "$marker" ]; then
+  touch "$marker"
+  printf '%s\n' 'slurm_load_jobs error: Socket timed out on send/recv operation' >&2
+  exit 1
+fi
+mapfile -t submit_args < "$(dirname "$0")/submitted-args"
+set -- "${submit_args[@]}"
 array=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -30,9 +46,10 @@ while [ "$index" -le "$last" ]; do
   SLURM_ARRAY_TASK_ID="$index" "$worker" "$@" || true
   index=$((index + 1))
 done
-printf '90001\n'
+printf '90001_0\n'
 """)
         chmod(fake_sbatch, 0o755)
+        chmod(fake_squeue, 0o755)
 
         config = LauncherConfig(project_dir=project, base_config=seed_path,
             output_dir=joinpath(directory, "slurm-runs"), timeout_seconds=120.)
@@ -43,13 +60,14 @@ printf '90001\n'
             [MetricTarget("daily_detections", fill(0.25, 2); scale=1.)];
             smoothing_days=1, checkpoint_policy=policy)
         execution = ExecutionOptions(backend=:slurm, max_workers=2,
-            slurm=SlurmOptions(submit_command=fake_sbatch, queue_command="/usr/bin/true",
+            slurm=SlurmOptions(submit_command=fake_sbatch, queue_command=fake_squeue,
                 cancel_command="/usr/bin/true", cpus_per_task=1, memory="2G",
                 sbatch_args=["--account=fixture"],
                 time_limit="00:05:00", poll_interval_seconds=0.01,
                 wait_timeout_seconds=60.))
         proposals = [Dict(:school => value) for value in (0.25, 0.5)]
         candidates = MTA._evaluate_candidates(evaluator, proposals, 2, [37, 38], execution)
+        @test isfile(joinpath(directory, "queue-timeout"))
         @test getfield.(candidates, :score) ≈ [0.0, 0.25]
         assessment = MTA._candidate_checkpoint(evaluator, first(candidates), [37, 38], 0.1)
         @test assessment.decision === :confirmed && assessment.replicate_seeds == [37, 38]
