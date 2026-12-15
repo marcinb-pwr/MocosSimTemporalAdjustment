@@ -511,6 +511,57 @@ In `runs/dec14-school-start/`, use `matched_pairs` in
 household and mild detection settings. The evidence includes the
 corresponding count errors for detections at ages 5–14 and 35–59.
 
+## Compare death multipliers 1.0, 1.2 and 1.5
+
+`experiments/dec14_death_multiplier_levels.toml` uses the saved candidate
+70 and five specified contact and detection settings. These include the
+reduced school and class rates and candidates 62 and 63 from the severity
+search. Each of the six settings runs all three exact multipliers with
+shared seeds. The saved candidate supplies the school calendar and the
+initial temporal settings. In MocosSim, the multiplier applies to the
+critical branch of clinical progression. The simulated death totals also
+depend on the timing and age distribution of infections.
+
+Screening uses days 120, 240 and 298 with two seeds. All complete
+configurations add a fresh seed at those horizons and use all three on
+day 360. There are 18 configurations and up to 216 simulations with 32
+concurrent Slurm tasks. The same six outcome series and validation
+margins as in the severity search apply. The best passing configuration
+at any multiplier can supply the 730-day fit.
+
+Use the WCSS exports from the severity search and create a worktree for
+this run. Point it to the saved candidate 70.
+
+```bash
+dec14_source="$HOME/1.7.0-school_class/MocosSimTemporalAdjustment"
+dec14_levels="${dec14_source}-death-levels"
+git -C "$dec14_source" fetch origin codex/dec14-death-multiplier-levels &&
+GIT_LFS_SKIP_SMUDGE=1 git -C "$dec14_source" worktree add --detach "$dec14_levels" FETCH_HEAD &&
+cd "$dec14_levels"
+export MOCOSSIM_STARTING_CONFIG="$dec14_source/runs/dec14-start/start_wide_ymcMJt/starting_config.json"
+
+"$DEC14_JULIA" --startup-file=no --project=. scripts/search_starting_point.jl \
+  experiments/dec14_death_multiplier_levels.toml --check &&
+sbatch --export=ALL --job-name=dec14-death-levels --cpus-per-task=1 --mem=4G --time=1-00:00:00 \
+  --output=dec14-death-levels-%j.log \
+  --wrap='exec "$DEC14_JULIA" --startup-file=no --project=. scripts/search_starting_point.jl experiments/dec14_death_multiplier_levels.toml'
+```
+
+The reports are under `runs/dec14-death-multiplier-levels/`. In both result
+files, `matched_pairs` compares each higher multiplier with 1.0 at the
+same settings. Use the indices to find the signed count errors in
+`candidates`, particularly deaths at ages 35–59 and 80+, and detections
+through day 298. A negative `median_delta` favors the higher multiplier.
+
+For an exact-value comparison in another profile, `paired_values` must
+include the control value. Each trial table describes the remaining
+settings once. The control and each trial use every value in the list.
+`search.random_starts + 1` is the total configuration budget including
+the control, so divide it by the number of values to get the number of
+settings. Additional settings within that budget are sampled. Set
+`search.survivors` to `search.random_starts` to validate all complete
+configurations.
+
 ## Faster temporal fitting on WCSS
 
 The fit keeps day 298 as a cumulative anchor and proceeds to day 312.

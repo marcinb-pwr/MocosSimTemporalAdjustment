@@ -204,6 +204,36 @@ end
         raw["starting_point"]["control"]["school"] = 0.6
         open(io -> TOML.print(io, raw), path, "w")
         @test_throws ArgumentError search_starting_point(path; check=true)
+
+        raw["starting_point"]["control"]["school"] = 0.12
+        raw["parameters"][2]["upper"] = 1.5
+        raw["search"]["random_starts"] = 8
+        raw["search"]["survivors"] = 8
+        raw["starting_point"]["trials"] = [Dict("school" => 0.3)]
+        raw["starting_point"]["paired_values"] = [1.2, 1.5, 1.0]
+        open(io -> TOML.print(io, raw), path, "w")
+        exact = search_starting_point(path; check=true)
+        @test (exact.max_screen, exact.max_validation) == (36, 45)
+        @test exact.paired_values == [1.0, 1.2, 1.5]
+        @test first(exact.proposals) == first(plan.proposals)
+        @test exact.validation_seeds == plan.validation_seeds
+        @test length(unique(values[:school] for values in exact.proposals)) == 3
+        @test all([values[:severity] for values in exact.proposals if values[:school] == school] == exact.paired_values
+                  for school in unique(values[:school] for values in exact.proposals))
+        rows = [(; index, values, evidence=[(; horizon=4, deltas=fill(-values[:severity], 2))])
+                for (index, values) in enumerate(exact.proposals)]
+        pairs = MTA._starting_matched_pairs(exact, rows)
+        @test length(pairs) == 6
+        @test all(rows[pair.fixed_index].values[:school] == rows[pair.varied_index].values[:school] &&
+                  only(pair.evidence).median_delta ≈ 1.0 - rows[pair.varied_index].values[:severity] for pair in pairs)
+
+        raw["search"]["random_starts"] = 7
+        open(io -> TOML.print(io, raw), path, "w")
+        @test_throws ArgumentError search_starting_point(path; check=true)
+        raw["search"]["random_starts"] = 8
+        raw["starting_point"]["paired_values"] = [1.0, 1.2, 1.6]
+        open(io -> TOML.print(io, raw), path, "w")
+        @test_throws ArgumentError search_starting_point(path; check=true)
     end
 end
 
