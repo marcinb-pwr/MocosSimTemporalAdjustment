@@ -336,6 +336,7 @@ whichever is larger. Dark figure estimates remain available in the
 simulation reports as a diagnostic.
 
 With the [bundled Saxony setup](../README.md#set-up-the-bundled-saxony-profiles)
+and the [household attack rate launcher](#household-attack-rate-on-wcss)
 in place, preflight from the optimizer repository root and submit the
 controller. Omit `--wide` for the pilot. Add any cluster account and
 partition options to both the controller command and
@@ -520,11 +521,14 @@ corresponding count errors for detections at ages 5–14 and 35–59.
 
 ### Re-score an existing school run on cumulative totals
 
-Use the WCSS exports and simulation inputs from the original school run.
+Use the WCSS exports and simulation inputs from the original school run,
+with `MOCOSSIM_LAUNCHER_DIR` set to the checkout described in
+[Household attack rate on WCSS](#household-attack-rate-on-wcss).
 The checkout below keeps those inputs and the original reports available
 for `--resume`. `--retry-missing` reuses matching daily outputs and schedules
 simulations for missing or unusable outputs and newly shortlisted cases
-that lack validation data.
+that lack validation data. Each new simulation records the household
+diagnostic. Older evaluations without it report `null` when reused.
 
 ```bash
 dec14_source="$HOME/1.7.0-school_class/MocosSimTemporalAdjustment"
@@ -636,10 +640,9 @@ starts at simulation day zero.
 
 ## Household attack rate on WCSS
 
-Enable `write_household_attack_rate = true` in the profile's `[launcher]`
-table to collect the rate during the starting-point search or temporal fit.
-The starting-point search passes the setting to `fit_from_start.toml` when
-the fit profile has no explicit setting for it. The launcher computes the
+The bundled Dec14 profiles set `write_household_attack_rate = true` in
+`[launcher]`, including the template used for `fit_from_start.toml`.
+The launcher computes the
 single-introduction estimate from the infection forest on the compute node.
 It uses the grid warmup's 14-day follow-up and saves counts and rates for
 each trajectory. Care units are reported separately. At day 730, eligibility
@@ -654,13 +657,11 @@ keep the same simulator pin and Julia dependencies.
 dec14_wcss="$HOME/1.7.0-school_class"
 dec14_source="$dec14_wcss/MocosSimTemporalAdjustment"
 dec14_launcher="$dec14_wcss/MocosSimLauncher"
-git -C "$dec14_launcher" fetch origin codex/extra-trajectory-outputs &&
-git -C "$dec14_launcher" worktree add --detach "$dec14_launcher-household" FETCH_HEAD &&
-cp "$dec14_launcher/Manifest.toml" "$dec14_launcher-household/Manifest.toml"
-
-git -C "$dec14_source" fetch origin codex/household-attack-rate &&
-GIT_LFS_SKIP_SMUDGE=1 git -C "$dec14_source" worktree add --detach "$dec14_source-household" FETCH_HEAD &&
-cd "$dec14_source-household"
+if [ ! -e "$dec14_launcher-household/.git" ]; then
+  git -C "$dec14_launcher" fetch origin codex/extra-trajectory-outputs &&
+  git -C "$dec14_launcher" worktree add --detach "$dec14_launcher-household" FETCH_HEAD &&
+  cp "$dec14_launcher/Manifest.toml" "$dec14_launcher-household/Manifest.toml"
+fi
 export MOCOSSIM_LAUNCHER_DIR="$dec14_launcher-household"
 export MOCOSSIM_INPUT_DIR="$dec14_source/experiments"
 

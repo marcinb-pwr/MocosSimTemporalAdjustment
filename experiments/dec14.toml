@@ -12,6 +12,7 @@ num_trajectories = 1
 timeout_seconds = 14400.0
 compiled_modules = true
 write_summary = false
+write_household_attack_rate = true
 
 [execution]
 backend = "local"
