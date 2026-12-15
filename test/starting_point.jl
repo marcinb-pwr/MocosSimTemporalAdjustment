@@ -82,11 +82,116 @@
         @test isempty(filter(endswith(".jld2"),
             readdir(joinpath(resumed.directory, "screen", "day_2", "reused", "1"))))
 
+        retry_source = joinpath(directory, "retry_source")
+        cp(result.directory, retry_source)
+        late = first(readdir(joinpath(retry_source, "validation", "day_2"); join=true))
+        late_report = JSON.parsefile(joinpath(late, "evaluation.json"))
+        late_report["status"] = "failed"
+        late_report["score"] = nothing
+        MTA._write_json(joinpath(late, "evaluation.json"), late_report)
+        MTA._write_json(joinpath(late, "worker_status.json"), Dict("status" => "completed", "exit_code" => 0))
+
+        unreported = first(readdir(joinpath(retry_source, "screen", "day_4"); join=true))
+        rm(joinpath(unreported, "evaluation.json"))
+        MTA._write_json(joinpath(unreported, "worker_status.json"), Dict("status" => "completed", "exit_code" => 0))
+        missing = first(readdir(joinpath(retry_source, "validation", "day_6"); join=true))
+        rm(joinpath(missing, "output_daily.jld2"))
+
+        mktemp() do _, io
+            redirect_stdout(io) do
+                search_starting_point(path; check=true, resume_from=retry_source, retry_missing=true)
+            end
+            seekstart(io)
+            diagnostics = read(io, String)
+            @test occursin("screen day=4 reused=4 recovered=1 retry=0", diagnostics)
+            @test occursin("validation day=2 reused=2 recovered=1 retry=0", diagnostics)
+            @test occursin("Will schedule 1 simulations", diagnostics)
+        end
+        retried = search_starting_point(path; resume_from=retry_source, retry_missing=true)
+        @test retried.status == "validated"
+        retried_report = JSON.parsefile(joinpath(retried.directory, "starting_point_result.json"))
+        @test retried_report["scheduled_simulations"] == 1
+        @test retried_report["reused_simulations"] == 17
+        @test retried_report["recovered_simulations"] == 2
+        @test JSON.parsefile(retried.seed_path) == selected
+        @test JSON.parsefile(joinpath(late, "evaluation.json"))["status"] == "failed"
+        @test !isfile(joinpath(unreported, "evaluation.json"))
+
         raw["starting_point"]["validation_repetitions"] = 2
         open(io -> TOML.print(io, raw), path, "w")
         @test_throws ArgumentError search_starting_point(path; check=true)
         raw["starting_point"]["validation_repetitions"] = 1
         raw["search"]["horizons"] = [2, 4, 5]
+        open(io -> TOML.print(io, raw), path, "w")
+        @test_throws ArgumentError search_starting_point(path; check=true)
+    end
+end
+
+@testset "paired scalar search and age-aware fit handoff" begin
+    mktempdir() do directory
+        project, seed_path, seed = fixture_project(directory)
+        seed["initial_conditions"]["death_multiplier"] = 1.0
+        seed["household_params"] = Dict("holidays_start_stop" => [1, 3])
+        MTA._write_json(seed_path, seed)
+        write(joinpath(directory, "cases.csv"), "day,value\n" * join(["$day,0.3\n" for day in 1:6]))
+        write(joinpath(directory, "deaths.csv"), "day,value\n" * join(["$day,0.6\n" for day in 1:6]))
+        parameters = [
+            Dict("name" => "school", "path" => "transmission_probabilities.school",
+                 "lower" => 0.08, "upper" => 0.42),
+            Dict("name" => "severity", "path" => "initial_conditions.death_multiplier",
+                 "lower" => 0.4, "upper" => 1.2),
+        ]
+        raw = Dict{String,Any}(
+            "launcher" => Dict("project_dir" => project, "base_config" => "seed.json",
+                               "output_dir" => "runs"),
+            "execution" => Dict("max_workers" => 4, "progress" => false),
+            "search" => Dict("horizons" => [2, 4, 6], "random_starts" => 4,
+                             "survivors" => 2, "repetitions" => 2),
+            "parameters" => parameters,
+            "metrics" => [Dict("name" => "daily_detections", "file" => "cases.csv")],
+            "scoring" => Dict("smoothing_days" => 1, "recent_days" => 2))
+        template_dir = mkdir(joinpath(directory, "templates"))
+        template = deepcopy(raw)
+        template["launcher"]["base_config"] = "../seed.json"
+        template["metrics"][1]["file"] = "../cases.csv"
+        open(io -> TOML.print(io, template), joinpath(template_dir, "fit.toml"), "w")
+        raw["metrics"] = vcat(raw["metrics"],
+            [Dict("name" => "daily_age_35_59_deaths", "file" => "deaths.csv")])
+        raw["starting_point"] = Dict(
+            "control" => Dict("school" => 0.12),
+            "trials" => [Dict("school" => 0.3), Dict("school" => 0.3, "severity" => 0.6)],
+            "paired_parameter" => "severity",
+            "fit_profile" => "templates/fit.toml",
+            "fit_use_starting_metrics" => true,
+            "fit_overrides" => Dict("execution" => Dict("max_workers" => 32)))
+        path = joinpath(directory, "start.toml")
+        open(io -> TOML.print(io, raw), path, "w")
+
+        plan = search_starting_point(path; check=true)
+        @test (plan.max_screen, plan.max_validation) == (20, 15)
+        @test first(plan.proposals) == Dict(:school => 0.12, :severity => 1.0)
+        @test plan.proposals[4][:school] == plan.proposals[5][:school]
+        @test plan.proposals[4][:severity] != plan.proposals[5][:severity] == 1.0
+        @test length(plan.validation_seeds) == 3
+
+        result = search_starting_point(path)
+        @test result.status == "validated"
+        report = JSON.parsefile(joinpath(result.directory, "starting_point_result.json"))
+        screen = JSON.parsefile(joinpath(result.directory, "screen_result.json"))
+        @test screen["finalists"] == [3, 2]
+        @test any(pair -> pair["fixed_index"] == 2 && pair["varied_index"] == 3 &&
+                          all(e -> e["median_delta"] ≈ -0.2, pair["evidence"]), screen["matched_pairs"])
+        @test report["passing_candidates"] == [3, 2]
+        @test report["best_varied_index"] == 3
+        @test report["selected_index"] == report["best_fixed_index"] == 2
+        @test report["control_values"] == Dict("school" => 0.12, "severity" => 1.0)
+        fit = load_fit_config(result.fit_profile)
+        @test fit.evaluator.base["initial_conditions"]["death_multiplier"] == 1.0
+        @test fit.evaluator.base["household_params"] == seed["household_params"]
+        @test getfield.(fit.evaluator.targets, :name) == ["daily_detections", "daily_age_35_59_deaths"]
+        @test fit.execution.max_workers == 32
+
+        raw["starting_point"]["control"]["school"] = 0.6
         open(io -> TOML.print(io, raw), path, "w")
         @test_throws ArgumentError search_starting_point(path; check=true)
     end

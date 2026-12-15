@@ -151,6 +151,7 @@ jldopen(daily, "w") do file
     for id in 1:n
         group = JLD2.Group(file, string(id))
         group["daily_detections"] = fill(config["transmission_probabilities"]["school"], horizon)
+        group["daily_age_35_59_deaths"] = fill(get(config["initial_conditions"], "death_multiplier", 0.0), horizon)
     end
 end
 if summary !== nothing
