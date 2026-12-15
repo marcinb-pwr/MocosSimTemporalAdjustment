@@ -142,8 +142,8 @@ end
                  "lower" => 0.4, "upper" => 1.2),
         ]
         raw = Dict{String,Any}(
-            "launcher" => Dict("project_dir" => project, "base_config" => "seed.json",
-                               "output_dir" => "runs"),
+            "launcher" => Dict{String,Any}("project_dir" => project, "base_config" => "seed.json",
+                                           "output_dir" => "runs"),
             "execution" => Dict("max_workers" => 4, "progress" => false),
             "search" => Dict("horizons" => [2, 4, 6], "random_starts" => 4,
                              "survivors" => 2, "repetitions" => 2),
