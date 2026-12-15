@@ -80,7 +80,7 @@ function _starting_point_plan(path; wide::Bool=false)
     end
     _reject_unknown(settings, ("validation_repetitions", "validation_min_pairs", "minimum_improvement",
         "max_score_regression", "relative_count_allowance", "count_floors", "control", "trials",
-        "paired_parameter",
+        "paired_parameter", "prefer_control_value",
         "fit_profile", "fit_use_starting_metrics", "fit_overrides"),
         "starting_point")
     fit = _load_fit_config(path, raw)
@@ -139,6 +139,9 @@ function _starting_point_plan(path; wide::Bool=false)
              for (i, values) in enumerate(trials)]
     nrandom = options.random_starts - length(fixed)
     paired_parameter = get(settings, "paired_parameter", nothing)
+    prefer_control_value = get(settings, "prefer_control_value", true)
+    prefer_control_value isa Bool ||
+        throw(ArgumentError("starting_point.prefer_control_value must be a boolean"))
     if paired_parameter !== nothing
         paired_parameter isa AbstractString && haskey(center, Symbol(paired_parameter)) ||
             throw(ArgumentError("starting_point.paired_parameter must name a searched parameter"))
@@ -181,7 +184,8 @@ function _starting_point_plan(path; wide::Bool=false)
     max_validation = (1 + max_finalists) * validation_runs_per_candidate
 
     next_profile = _starting_fit_template(path, settings, raw["metrics"], evaluator.config.base_config)
-    (; fit, proposals, paired_parameter, screen_seeds, fresh_seeds, validation_seeds, screen_horizons, validation_horizons,
+    (; fit, proposals, paired_parameter, prefer_control_value, screen_seeds, fresh_seeds, validation_seeds,
+       screen_horizons, validation_horizons,
        screen_pairs, validation_pairs, validation_majority, minimum_improvement, max_score_regression,
        relative_count_allowance, floors, max_finalists, screen_tasks, validation_tasks,
        validation_runs_per_candidate, max_screen, max_validation, next_profile)
@@ -598,7 +602,8 @@ function search_starting_point(path::AbstractString; check::Bool=false, wide::Bo
         findfirst(r -> _starting_at_control(plan, r), winners)
     varied_winner = plan.paired_parameter === nothing ? nothing :
         findfirst(r -> !_starting_at_control(plan, r), winners)
-    winner = isempty(winners) ? nothing : winners[something(fixed_winner, 1)]
+    preferred_winner = plan.prefer_control_value ? something(fixed_winner, 1) : 1
+    winner = isempty(winners) ? nothing : winners[preferred_winner]
     status = if winner !== nothing
         "validated"
     elseif isempty(validation) || any(r -> !r.complete, validation)
@@ -617,6 +622,7 @@ function search_starting_point(path::AbstractString; check::Bool=false, wide::Bo
         (; status, profile=abspath(path), wide, resume_from, baseline=fit.evaluator.config.base_config,
            control_values=first(plan.proposals),
            paired_parameter=plan.paired_parameter,
+           prefer_control_value=plan.prefer_control_value,
            best_fixed_index=fixed_winner === nothing ? nothing : winners[fixed_winner].index,
            best_varied_index=varied_winner === nothing ? nothing : winners[varied_winner].index,
            selected_index=winner === nothing ? 1 : winner.index, seed_path, fit_profile,

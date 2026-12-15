@@ -191,6 +191,16 @@ end
         @test getfield.(fit.evaluator.targets, :name) == ["daily_detections", "daily_age_35_59_deaths"]
         @test fit.execution.max_workers == 32
 
+        raw["starting_point"]["prefer_control_value"] = false
+        open(io -> TOML.print(io, raw), path, "w")
+        ranked = search_starting_point(path; resume_from=result.directory)
+        ranked_report = JSON.parsefile(joinpath(ranked.directory, "starting_point_result.json"))
+        @test ranked.status == "validated"
+        @test ranked_report["selected_index"] == ranked_report["best_varied_index"] == 3
+        @test ranked_report["best_fixed_index"] == 2
+        @test ranked_report["scheduled_simulations"] == 0
+        @test JSON.parsefile(ranked.seed_path)["initial_conditions"]["death_multiplier"] == 0.6
+
         raw["starting_point"]["control"]["school"] = 0.6
         open(io -> TOML.print(io, raw), path, "w")
         @test_throws ArgumentError search_starting_point(path; check=true)
