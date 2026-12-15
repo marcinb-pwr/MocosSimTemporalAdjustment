@@ -663,11 +663,24 @@ Each adapter invocation retains its effective `config_candidate.json`,
 `num_trajectories` and a zero `window_start`; the seed JSON is never modified.
 It starts from day zero for each candidate, without simulator-state reuse.
 
-Summary output is disabled by default: at the tested launcher revision its
-summary writer accesses `state.forest.inedges`, which the pinned MocosSim's
-`RobinForest` does not provide. Daily output works independently and supplies
-the trajectory validation and scoring. Set `launcher.write_summary = true`
-only with a compatible summary writer; then the adapter also checks the summary.
+Daily output supplies trajectory validation and scoring. The optional
+`launcher.write_summary` requires a launcher that supports the simulator's
+infection forest. Older summary writers expect `state.forest.inedges`.
+
+Set `launcher.write_household_attack_rate = true` to report the simulated
+household attack rate with local or Slurm evaluations. The default CLI uses
+the launcher's `extra_outputs` interface to calculate it from the in-memory
+infection forest. Each candidate writes `household_attack_rate.json` and
+includes it in `evaluation.json` under `household_attack_rate`. It contains
+one summary per trajectory, with households and care units reported separately.
+Pool across seeds or trajectories by dividing summed `secondary_cases` by
+summed `contacts` within the same horizon and group. A zero denominator
+yields `null`. The rate is a diagnostic outside the fit objective.
+
+Previously saved starting-point results can still be reused. A legacy result
+without the summary records `household_attack_rate: null` when reused with
+this setting. New evaluations with the setting enabled require the summary.
+See [setup on WCSS](docs/dec14-calibration.md#household-attack-rate-on-wcss).
 
 Nonzero process exits, timeouts, missing/malformed output, missing trajectories,
 short series and nonfinite/negative predictions fail the invocation. Short

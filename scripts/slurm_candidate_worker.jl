@@ -2,6 +2,8 @@
 
 using JSON
 
+include(joinpath(@__DIR__, "..", "src", "launcher_command.jl"))
+
 function write_status(path, payload)
     temporary = path * ".tmp"
     open(temporary, "w") do io
@@ -12,13 +14,14 @@ function write_status(path, payload)
 end
 
 function main()
-    length(ARGS) == 8 ||
-        error("expected LIST_FILE JULIA_BIN PROJECT_DIR ADVANCED_CLI TIMEOUT THREADS COMPILED_MODULES WRITE_SUMMARY")
+    length(ARGS) in (8, 9) ||
+        error("expected LIST_FILE JULIA_BIN PROJECT_DIR ADVANCED_CLI TIMEOUT THREADS COMPILED_MODULES WRITE_SUMMARY [WRITE_HOUSEHOLD_ATTACK_RATE]")
     list_file, julia_bin, project_dir, advanced_cli = ARGS[1:4]
     timeout_seconds = parse(Float64, ARGS[5])
     threads = parse(Int, ARGS[6])
     compiled_modules = lowercase(ARGS[7]) == "true"
     write_summary = lowercase(ARGS[8]) == "true"
+    write_household_attack_rate = length(ARGS) == 9 && lowercase(ARGS[9]) == "true"
     isfinite(timeout_seconds) && timeout_seconds > 0 || error("timeout must be positive and finite")
     threads > 0 || error("threads must be positive")
 
@@ -29,24 +32,20 @@ function main()
     !isempty(directory) || error("candidate directory is empty")
     config_path = joinpath(directory, "config_candidate.json")
     daily_path = joinpath(directory, "output_daily.jld2")
-    summary_path = joinpath(directory, "summary.jld2")
     status_path = joinpath(directory, "worker_status.json")
     stdout_path = joinpath(directory, "stdout.log")
     stderr_path = joinpath(directory, "stderr.log")
-    command = [julia_bin, "--startup-file=no", "--project=$project_dir", "--threads=$threads"]
-    compiled_modules || push!(command, "--compiled-modules=no")
-    append!(command, [advanced_cli, config_path, "--output-daily", daily_path])
-    write_summary && append!(command, ["--output-summary", summary_path])
+    command = _candidate_launcher_command(directory, julia_bin, project_dir, advanced_cli;
+        threads, compiled_modules, write_summary, write_household_attack_rate)
 
     status = Dict{String,Any}("status" => "failed", "timed_out" => false,
-        "exit_code" => nothing, "command" => command)
+        "exit_code" => nothing, "command" => collect(command))
     started = time_ns()
     try
         isfile(config_path) || error("candidate config is missing: $config_path")
         open(stdout_path, "w") do stdout_io
             open(stderr_path, "w") do stderr_io
-                process = run(pipeline(Cmd(Cmd(command); dir=project_dir);
-                    stdout=stdout_io, stderr=stderr_io); wait=false)
+                process = run(pipeline(command; stdout=stdout_io, stderr=stderr_io); wait=false)
                 try
                     timed = timedwait(() -> process_exited(process), timeout_seconds;
                                       pollint=min(0.25, timeout_seconds))

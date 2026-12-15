@@ -192,6 +192,7 @@ end
         @test fit.execution.max_workers == 32
 
         raw["starting_point"]["prefer_control_value"] = false
+        raw["launcher"]["write_household_attack_rate"] = true
         open(io -> TOML.print(io, raw), path, "w")
         ranked = search_starting_point(path; resume_from=result.directory)
         ranked_report = JSON.parsefile(joinpath(ranked.directory, "starting_point_result.json"))
@@ -200,6 +201,10 @@ end
         @test ranked_report["best_fixed_index"] == 2
         @test ranked_report["scheduled_simulations"] == 0
         @test JSON.parsefile(ranked.seed_path)["initial_conditions"]["death_multiplier"] == 0.6
+        @test load_fit_config(ranked.fit_profile).evaluator.config.write_household_attack_rate
+        saved_reports = [JSON.parsefile(joinpath(root, "evaluation.json"))
+                         for (root, _, files) in walkdir(ranked.directory) if "evaluation.json" in files]
+        @test all(report["household_attack_rate"] === nothing for report in saved_reports)
 
         raw["starting_point"]["control"]["school"] = 0.6
         open(io -> TOML.print(io, raw), path, "w")

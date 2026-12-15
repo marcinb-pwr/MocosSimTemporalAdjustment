@@ -159,6 +159,17 @@ if summary !== nothing
         file["num_infections"] = zeros(Int, n)
     end
 end
+household_idx = findfirst(==("--output-household-attack-rate"), ARGS)
+if household_idx !== nothing && mode != "missing-household"
+    counts = (; households=0, contacts=0, secondary_cases=0, direct_cases=0, later_generation_cases=0,
+        households_without_spread=0, excluded_recent_households=0, excluded_non_single_introductions=0,
+        attack_rate=nothing)
+    trajectories = [(; trajectory_id, households=counts, care_units=counts) for trajectory_id in 1:n]
+    open(ARGS[household_idx+1], "w") do io
+        JSON.print(io, (; method="single_introduction", horizon, followup_days=14,
+                        last_infection_cutoff=horizon - 14, trajectories))
+    end
+end
 open(joinpath(dirname(ARGS[1]), "worker_timing.json"), "w") do io
     JSON.print(io, Dict("started"=>started, "finished"=>time(), "pid"=>getpid()))
 end
@@ -205,8 +216,10 @@ end
     mktempdir() do directory
         project, seed_path, seed = fixture_project(directory)
         target = MetricTarget("daily_detections", [0.25,0.25]; scale=1.)
-        config = LauncherConfig(project_dir=project, base_config=seed_path,
-            output_dir=joinpath(directory,"runs"), timeout_seconds=120., write_summary=true)
+        fixture_cli = cp(joinpath(project, "advanced_cli.jl"), joinpath(project, "fixture_cli.jl"))
+        config = LauncherConfig(project_dir=project, base_config=seed_path, advanced_cli=fixture_cli,
+            output_dir=joinpath(directory,"runs"), timeout_seconds=120., write_summary=true,
+            write_household_attack_rate=true)
         evaluator = LauncherEvaluator(config, Dict(:school=>"transmission_probabilities.school"), [target]; smoothing_days=1)
         candidate = render_candidate(evaluator, Dict(:school=>0.25), 2, 37)
         @test candidate["params_seed"] == 37 && candidate["stop_simulation_time"] == 2
@@ -218,6 +231,16 @@ end
         @test report["status"] == "completed" && report["exit_code"] == 0
         @test report["fitted_parameters"] == Dict("school"=>0.25)
         @test JSON.parsefile(joinpath(only(directories), "config_candidate.json"))["params_seed"] == 37
+        @test report["household_attack_rate"] == JSON.parsefile(joinpath(only(directories), "household_attack_rate.json"))
+        @test only(report["household_attack_rate"]["trajectories"])["households"]["attack_rate"] === nothing
+
+        seed["fixture_mode"] = "missing-household"
+        MTA._write_json(seed_path, seed)
+        missing_summary = LauncherEvaluator(config, Dict(:school=>"transmission_probabilities.school"), [target])
+        @test isinf(missing_summary(Dict(:school=>0.25), 2, 38))
+        failed_dir = only(filter(path -> path != only(directories), readdir(config.output_dir; join=true)))
+        @test occursin("household attack rate summary is missing", JSON.parsefile(joinpath(failed_dir, "evaluation.json"))["error"])
+
         for mode in ("exit", "missing", "malformed", "timeout")
             seed["fixture_mode"] = mode
             MTA._write_json(seed_path, seed)
