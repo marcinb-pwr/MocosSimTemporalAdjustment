@@ -9,6 +9,7 @@ num_trajectories = 1
 timeout_seconds = 7200.0
 compiled_modules = true
 write_summary = false
+write_household_attack_rate = true
 
 [execution]
 backend = "slurm"
@@ -32,6 +33,7 @@ min_successful_replicates = 2
 seed = 2026121503
 
 [starting_point]
+objective = "cumulative_counts"
 paired_parameter = "initial_conditions.death_multiplier"
 paired_values = [1.0, 1.2, 1.5]
 prefer_control_value = false
@@ -100,13 +102,6 @@ max_rounds_per_horizon = 3
 
 [starting_point.fit_overrides.execution]
 max_workers = 32
-
-[scoring]
-smoothing_days = 7
-recent_days = 28
-recent_weight = 0.25
-bias_weight = 0.35
-recent_scale_floor_fraction = 0.25
 
 [[metrics]]
 name = "daily_detections"

@@ -82,8 +82,12 @@ function _starting_point_plan(path; wide::Bool=false)
     _reject_unknown(settings, ("validation_repetitions", "validation_min_pairs", "minimum_improvement",
         "max_score_regression", "relative_count_allowance", "count_floors", "control", "trials",
         "paired_parameter", "paired_values", "prefer_control_value",
-        "fit_profile", "fit_use_starting_metrics", "fit_overrides"),
+        "fit_profile", "fit_use_starting_metrics", "fit_overrides", "objective"),
         "starting_point")
+    objective = get(settings, "objective", "trajectory")
+    objective in ("trajectory", "cumulative_counts") ||
+        throw(ArgumentError("starting_point.objective must be trajectory or cumulative_counts"))
+    objective = Symbol(objective)
     fit = _load_fit_config(path, raw)
     evaluator, options = fit.evaluator, fit.options
     isempty(fit.temporal) && fit.checkpoint_policy === nothing ||
@@ -97,12 +101,14 @@ function _starting_point_plan(path; wide::Bool=false)
     length(options.horizons) >= 3 ||
         throw(ArgumentError("provide at least two screening horizons and a later validation horizon"))
     recent = evaluator.scoring.recent_days
-    recent > 0 && first(options.horizons) >= recent ||
-        throw(ArgumentError("each starting point horizon needs a complete recent scoring window"))
-    options.horizons[end] - options.horizons[end-1] >= recent + evaluator.smoothing_days - 1 ||
-        throw(ArgumentError("validation window, including smoothing, must follow the screening horizons"))
+    if objective === :trajectory
+        recent > 0 && first(options.horizons) >= recent ||
+            throw(ArgumentError("each starting point horizon needs a complete recent scoring window"))
+        options.horizons[end] - options.horizons[end-1] >= recent + evaluator.smoothing_days - 1 ||
+            throw(ArgumentError("validation window, including smoothing, must follow the screening horizons"))
+    end
     for target in evaluator.targets, day in options.horizons
-        first_needed = max(1, day - recent - evaluator.smoothing_days + 2)
+        first_needed = objective === :cumulative_counts ? 1 : max(1, day - recent - evaluator.smoothing_days + 2)
         day <= length(target.observed) && all(!ismissing, view(target.observed, first_needed:day)) ||
             throw(ArgumentError("$(target.name) needs observed days $first_needed to $day"))
     end
@@ -210,7 +216,8 @@ function _starting_point_plan(path; wide::Bool=false)
     max_validation = (1 + max_finalists) * validation_runs_per_candidate
 
     next_profile = _starting_fit_template(path, settings, raw["metrics"], evaluator.config)
-    (; fit, proposals, paired_parameter, paired_values, prefer_control_value, screen_seeds, fresh_seeds, validation_seeds,
+    (; fit, objective, proposals, paired_parameter, paired_values, prefer_control_value,
+       screen_seeds, fresh_seeds, validation_seeds,
        screen_horizons, validation_horizons,
        screen_pairs, validation_pairs, validation_majority, minimum_improvement, max_score_regression,
        relative_count_allowance, floors, max_finalists, screen_tasks, validation_tasks,
@@ -223,6 +230,14 @@ function _starting_holdout_score(report, evaluator)
         target.weight * (metric["score"] +
             evaluator.scoring.bias_weight * abs(metric["normalized_signed_bias"]))
     end / sum(t.weight for t in evaluator.targets)
+end
+
+function _starting_cumulative_score(report, targets, horizon)
+    sum(targets) do target
+        observed = sum(view(target.observed, 1:horizon))
+        count_error = report["metrics"][target.name]["cumulative_count_error"]
+        target.weight * abs(count_error) / max(observed, 1.0)
+    end / sum(t.weight for t in targets)
 end
 
 function _starting_count_comparison(plan, target, paired, window)
@@ -240,8 +255,16 @@ end
 function _starting_comparison(plan, reports, values, seeds, horizon, minimum_pairs;
                               required_seeds=Int[])
     evaluator = plan.fit.evaluator
-    holdout = horizon == last(plan.validation_horizons)
-    score(report) = holdout ? _starting_holdout_score(report, evaluator) : report["score"]
+    if plan.objective === :cumulative_counts
+        score = report -> _starting_cumulative_score(report, evaluator.targets, horizon)
+        windows = (:prefix,)
+    elseif horizon == last(plan.validation_horizons)
+        score = report -> _starting_holdout_score(report, evaluator)
+        windows = (:recent,)
+    else
+        score = report -> report["score"]
+        windows = (:prefix, :recent)
+    end
     control = first(plan.proposals)
     pairs = [get(reports, (seed, control), nothing) => get(reports, (seed, values), nothing)
              for seed in seeds]
@@ -250,7 +273,6 @@ function _starting_comparison(plan, reports, values, seeds, horizon, minimum_pai
     paired_seeds = seeds[findall(!isnothing, deltas)]
     enough_pairs = length(paired_seeds) >= minimum_pairs && all(in(paired_seeds), required_seeds)
     count_errors = if enough_pairs
-        windows = holdout ? (:recent,) : (:prefix, :recent)
         [_starting_count_comparison(plan, target, paired, window)
          for target in evaluator.targets for window in windows]
     else
@@ -590,6 +612,7 @@ function search_starting_point(path::AbstractString; check::Bool=false, wide::Bo
             "$(plan.validation_tasks) per validation horizon, with at most $workers active tasks")
     end
     println("Maximum $(plan.max_screen + plan.max_validation) simulations on the ", fit.execution.backend, " backend")
+    plan.objective === :cumulative_counts && println("Starting point scoring and validation use cumulative counts through each horizon")
     fit.evaluator.config.write_household_attack_rate && println("Household attack rate summaries enabled")
     if check
         if retry_missing
@@ -619,7 +642,7 @@ function search_starting_point(path::AbstractString; check::Bool=false, wide::Bo
         plan.screen_seeds, plan.screen_pairs, screen_directory; previous_directory=previous_screen, retry_missing)
     shortlist = _starting_shortlist(plan, screen.candidates)
     _write_json(joinpath(directory, "screen_result.json"),
-        (; seeds=plan.screen_seeds, minimum_pairs=plan.screen_pairs, candidates=screen.candidates,
+        (; objective=plan.objective, seeds=plan.screen_seeds, minimum_pairs=plan.screen_pairs, candidates=screen.candidates,
            finalists=getfield.(shortlist, :index), paired_parameter=plan.paired_parameter,
            paired_values=plan.paired_values, matched_pairs=_starting_matched_pairs(plan, screen.candidates)))
 
@@ -652,7 +675,7 @@ function search_starting_point(path::AbstractString; check::Bool=false, wide::Bo
         fit_profile = _starting_fit_profile(plan, directory, seed_path)
     end
     _write_json(joinpath(directory, "starting_point_result.json"),
-        (; status, profile=abspath(path), wide, resume_from, baseline=fit.evaluator.config.base_config,
+        (; status, objective=plan.objective, profile=abspath(path), wide, resume_from, baseline=fit.evaluator.config.base_config,
            control_values=first(plan.proposals),
            paired_parameter=plan.paired_parameter,
            paired_values=plan.paired_values,

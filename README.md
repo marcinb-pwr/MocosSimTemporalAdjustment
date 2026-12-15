@@ -667,9 +667,9 @@ Daily output supplies trajectory validation and scoring. The optional
 `launcher.write_summary` requires a launcher that supports the simulator's
 infection forest. Older summary writers expect `state.forest.inedges`.
 
-Set `launcher.write_household_attack_rate = true` to report the simulated
-household attack rate with local or Slurm evaluations. The default CLI uses
-the launcher's `extra_outputs` interface to calculate it from the in-memory
+The bundled Dec14 profiles set `launcher.write_household_attack_rate = true`
+for local and Slurm evaluations. The default CLI uses the launcher's
+`extra_outputs` interface to calculate the rate from the in-memory
 infection forest. Each candidate writes `household_attack_rate.json` and
 includes it in `evaluation.json` under `household_attack_rate`. It contains
 one summary per trajectory, with households and care units reported separately.

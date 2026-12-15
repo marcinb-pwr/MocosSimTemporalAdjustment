@@ -309,13 +309,20 @@ schedule, severity settings and temporal modulation vectors from `dec14.json`.
 | Check the control and finalists at day 360 on all three seeds | Up to 4 × 3 seeds = 12 | Up to 10 × 3 seeds = 30 |
 | Total | Up to 88 | Up to 450 |
 
-Each horizon is a separate launcher run. The screen ranks candidates on
-their paired losses relative to the control at both horizons and prefers
-candidates within the relative count and score margins. For days 60 and 298,
-validation reuses the two screening reports and adds the third seed. It
-uses the same parameter values and data score as the screen. At day 360
-it runs all three seeds and scores days 333–360, with the seven-day
-smoother using days from 327 onward.
+Each horizon is a separate launcher run. The Dec14 starting-point profiles
+set `starting_point.objective = "cumulative_counts"`. For each target, the
+loss is the absolute difference between the simulated and observed totals
+from day 1 through the horizon, divided by the observed total with a floor
+of one. The overall loss is the weighted mean of those relative errors.
+The paired score differences in `screen_result.json` and
+`starting_point_result.json` use this objective. Daily trajectory scores
+in individual evaluation reports are available for inspection.
+
+The screen prefers candidates within the cumulative count and score
+margins. At days 60 and 298 validation reuses the screening reports and
+adds a third seed. At day 360 it runs all three seeds and scores the totals
+from day 1 through day 360. The later temporal fit uses its own daily and
+recent-window scoring settings.
 
 The validated starting point must reduce the paired median day-298 loss by
 at least 0.02 and improve it on at least two of the three seeds, including
@@ -323,13 +330,13 @@ the third seed. Each validation horizon requires at least two successful
 pairs, including the third seed. The median loss
 increase at each horizon may be at most 0.03. For detections and deaths
 separately, validation compares the absolute signed count bias on each
-paired seed. The median added count error in each window may be at most
-5% of its observed total or the configured count floor, whichever is
-larger. The windows are cumulative and recent at days 60 and 298 and recent
-at day 360. Dark figure estimates remain available in the simulation
-reports as a diagnostic.
+paired seed. The median added cumulative count error at each horizon may
+be at most 5% of its observed total or the configured count floor,
+whichever is larger. Dark figure estimates remain available in the
+simulation reports as a diagnostic.
 
 With the [bundled Saxony setup](../README.md#set-up-the-bundled-saxony-profiles)
+and the [household attack rate launcher](#household-attack-rate-on-wcss)
 in place, preflight from the optimizer repository root and submit the
 controller. Omit `--wide` for the pilot. Add any cluster account and
 partition options to both the controller command and
@@ -414,9 +421,10 @@ matched draws and the same three severity-only trials, for 20 configurations.
 
 Screening uses days 120 and 298. Validation reserves places for both fixed
 and varied multipliers, adds a fresh seed at both screening horizons, and
-checks days 333–360 on all three seeds. The wide search schedules up to 450
-simulations, with up to 100 active array tasks. The pilot schedules up to
-105, with up to six active tasks. The outputs contain daily counts and logs.
+checks cumulative totals through day 360 on all three seeds. The wide
+search schedules up to 450 simulations, with up to 100 active array tasks.
+The pilot schedules up to 105, with up to six active tasks. The outputs
+contain daily counts and logs.
 
 The score includes total detections and deaths and four age series.
 Detections at ages 5–14 and 35–59 and deaths at ages 35–59 and 80+
@@ -483,9 +491,9 @@ comparison of school and class coefficients. The school range is 0.05
 to 0.30 and the class range is 0.05 to 0.36. Household transmission and
 mild detection vary within 0.18–0.27 and 0.105–0.20, respectively.
 
-The screen uses days 120, 240 and 298. Day 240 checks the spring period
-where the saved candidate 70 simulations undercounted detections.
-Validation adds a fresh seed and checks days 333–360. The profile uses
+The screen uses cumulative totals through days 120, 240 and 298. Day 240
+covers the spring wave. Validation adds a fresh seed and checks totals
+through day 360. The profile uses
 the same six outcomes and count allowances as the severity experiment.
 It reports the two school coefficient groups separately and promotes the
 best passing candidate by its paired day-298 loss improvement. The pilot
@@ -510,6 +518,34 @@ In `runs/dec14-school-start/`, use `matched_pairs` in
 `screen_result.json` to compare school coefficients at the same class,
 household and mild detection settings. The evidence includes the
 corresponding count errors for detections at ages 5–14 and 35–59.
+
+### Re-score an existing school run on cumulative totals
+
+Use the WCSS exports and simulation inputs from the original school run,
+with `MOCOSSIM_LAUNCHER_DIR` set to the checkout described in
+[Household attack rate on WCSS](#household-attack-rate-on-wcss).
+The checkout below keeps those inputs and the original reports available
+for `--resume`. `--retry-missing` reuses matching daily outputs and schedules
+simulations for missing or unusable outputs and newly shortlisted cases
+that lack validation data. Each new simulation records the household
+diagnostic. Older evaluations without it report `null` when reused.
+
+```bash
+dec14_source="$HOME/1.7.0-school_class/MocosSimTemporalAdjustment"
+dec14_cumulative="${dec14_source}-cumulative"
+git -C "$dec14_source" fetch origin codex/dec14-cumulative-start &&
+GIT_LFS_SKIP_SMUDGE=1 git -C "$dec14_source" worktree add --detach "$dec14_cumulative" FETCH_HEAD &&
+cd "$dec14_cumulative"
+
+export MOCOSSIM_STARTING_CONFIG="$dec14_source/runs/dec14-start/start_wide_ymcMJt/starting_config.json"
+export DEC14_SCHOOL_RUN="$HOME/1.7.0-school_class/MocosSimTemporalAdjustment-severity/runs/dec14-school-start/start_MhCnK7"
+
+"$DEC14_JULIA" --startup-file=no --project=. scripts/search_starting_point.jl \
+  experiments/dec14_school_start.toml --resume "$DEC14_SCHOOL_RUN" --retry-missing --check &&
+sbatch --export=ALL --job-name=dec14-school-cumulative --cpus-per-task=1 --mem=4G --time=1-00:00:00 \
+  --output=dec14-school-cumulative-%j.log \
+  --wrap='exec "$DEC14_JULIA" --startup-file=no --project=. scripts/search_starting_point.jl experiments/dec14_school_start.toml --resume "$DEC14_SCHOOL_RUN" --retry-missing'
+```
 
 ## Compare death multipliers 1.0, 1.2 and 1.5
 
@@ -604,10 +640,9 @@ starts at simulation day zero.
 
 ## Household attack rate on WCSS
 
-Enable `write_household_attack_rate = true` in the profile's `[launcher]`
-table to collect the rate during the starting-point search or temporal fit.
-The starting-point search passes the setting to `fit_from_start.toml` when
-the fit profile has no explicit setting for it. The launcher computes the
+The bundled Dec14 profiles set `write_household_attack_rate = true` in
+`[launcher]`, including the template used for `fit_from_start.toml`.
+The launcher computes the
 single-introduction estimate from the infection forest on the compute node.
 It uses the grid warmup's 14-day follow-up and saves counts and rates for
 each trajectory. Care units are reported separately. At day 730, eligibility
@@ -615,20 +650,21 @@ is evaluated over the entire 730-day prefix.
 
 Use the WCSS Julia and depot exports from the severity experiment. Create
 separate checkouts so existing jobs can continue using their current sources.
-Copy the manifest from the launcher checkout that already runs on WCSS to
-keep the same simulator pin and Julia dependencies.
+Fetch the launcher hook directly from the [upstream pull request](https://github.com/marcinb-pwr/MocosSimLauncher/pull/4).
+Copy the manifest and daily output writer into the new worktree to carry
+over the working WCSS dependencies and local output settings. Both files
+have the same upstream versions in the launcher PR and its base.
 
 ```bash
 dec14_wcss="$HOME/1.7.0-school_class"
 dec14_source="$dec14_wcss/MocosSimTemporalAdjustment"
 dec14_launcher="$dec14_wcss/MocosSimLauncher"
-git -C "$dec14_launcher" fetch origin codex/extra-trajectory-outputs &&
-git -C "$dec14_launcher" worktree add --detach "$dec14_launcher-household" FETCH_HEAD &&
-cp "$dec14_launcher/Manifest.toml" "$dec14_launcher-household/Manifest.toml"
-
-git -C "$dec14_source" fetch origin codex/household-attack-rate &&
-GIT_LFS_SKIP_SMUDGE=1 git -C "$dec14_source" worktree add --detach "$dec14_source-household" FETCH_HEAD &&
-cd "$dec14_source-household"
+if [ ! -e "$dec14_launcher-household/.git" ]; then
+  git -C "$dec14_launcher" fetch https://github.com/marcinb-pwr/MocosSimLauncher.git refs/pull/4/head &&
+  git -C "$dec14_launcher" worktree add --detach "$dec14_launcher-household" FETCH_HEAD &&
+  cp "$dec14_launcher/Manifest.toml" "$dec14_launcher-household/Manifest.toml" &&
+  cp "$dec14_launcher/src/outputs/daily_trajectories.jl" "$dec14_launcher-household/src/outputs/daily_trajectories.jl"
+fi
 export MOCOSSIM_LAUNCHER_DIR="$dec14_launcher-household"
 export MOCOSSIM_INPUT_DIR="$dec14_source/experiments"
 

@@ -117,6 +117,21 @@
         @test JSON.parsefile(joinpath(late, "evaluation.json"))["status"] == "failed"
         @test !isfile(joinpath(unreported, "evaluation.json"))
 
+        raw["starting_point"]["objective"] = "cumulative_counts"
+        raw["scoring"]["recent_days"] = 0
+        open(io -> TOML.print(io, raw), path, "w")
+        rescored = search_starting_point(path; resume_from=result.directory, retry_missing=true)
+        cumulative = JSON.parsefile(joinpath(rescored.directory, "starting_point_result.json"))
+        @test rescored.status == "validated" && cumulative["scheduled_simulations"] == 0
+        @test cumulative["objective"] == "cumulative_counts"
+        @test cumulative["reused_simulations"] == 18
+        cumulative_evidence = cumulative["candidates"][2]["evidence"]
+        @test getindex.(cumulative_evidence, "median_delta") ≈ [-0.4, -2 / 3, -2 / 3]
+        @test all(only(e["count_errors"])["window"] == "prefix" for e in cumulative_evidence)
+        @test load_fit_config(rescored.fit_profile).evaluator.scoring.recent_days == 2
+        delete!(raw["starting_point"], "objective")
+        raw["scoring"]["recent_days"] = 2
+
         raw["starting_point"]["validation_repetitions"] = 2
         open(io -> TOML.print(io, raw), path, "w")
         @test_throws ArgumentError search_starting_point(path; check=true)
@@ -252,13 +267,13 @@ end
 
     trial = Dict(:a => 0.4, :b => 5.0)
     target = MetricTarget("daily_deaths", fill(10.0, 6))
-    plan = (; fit=(; evaluator=(; targets=[target], scoring=ScoringOptions(recent_days=2))),
+    plan = (; objective=:trajectory, fit=(; evaluator=(; targets=[target], scoring=ScoringOptions(recent_days=2))),
         proposals=[center, trial], validation_horizons=[2, 4, 6], validation_majority=2,
         validation_seeds=[1, 2, 3], fresh_seeds=[3],
         relative_count_allowance=0.05, floors=Dict("daily_deaths" => 1.0),
         max_score_regression=0.03, minimum_improvement=0.02)
-    function run_report(score, recent_loss, error)
-        recent = Dict("days" => [5, 6], "cumulative_count_error" => error, "score" => recent_loss,
+    function run_report(score, recent_loss, error; recent_error=error)
+        recent = Dict("days" => [5, 6], "cumulative_count_error" => recent_error, "score" => recent_loss,
                       "normalized_signed_bias" => 0.0)
         Dict("score" => score, "metrics" => Dict("daily_deaths" =>
             Dict("days" => collect(1:6), "cumulative_count_error" => error, "recent" => recent)))
@@ -279,6 +294,17 @@ end
     @test !MTA._starting_validated(plan, (; complete=true, evidence=[prefix, prefix, end_window]))
     delete!(reports, (3, trial))
     @test !MTA._starting_comparison(plan, reports, trial, [1, 2, 3], 6, 2).enough_pairs
+
+    cumulative = merge(plan, (; objective=:cumulative_counts))
+    for seed in 1:3
+        reports[(seed, center)] = run_report(0.1, 0.1, 6; recent_error=0)
+        reports[(seed, trial)] = run_report(3.0, 3.0, 0; recent_error=20)
+    end
+    later = MTA._starting_comparison(cumulative, reports, trial, [1, 2, 3], 6, 2; required_seeds=[3])
+    @test later.median_delta ≈ -0.1
+    @test only(later.count_errors).window == :prefix
+    @test only(later.count_errors).added_error == -6
+    @test !MTA._starting_regression(cumulative, later)
 end
 
 @testset "validation requires improvement on the fresh seed" begin
