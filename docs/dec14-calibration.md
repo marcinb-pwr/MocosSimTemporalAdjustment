@@ -403,8 +403,8 @@ simulations, with up to 100 active array tasks. The pilot schedules up to
 The score includes total detections and deaths and four age series.
 Detections at ages 5–14 and 35–59 and deaths at ages 35–59 and 80+
 each get weight 0.25, with weight 1.0 for each total. Validation compares
-signed count errors for each target, using the same relative allowance
-and count floors as in the starting point procedure above. Lowering
+signed count errors for each target, using the 5% relative allowance
+and the configured count floors. Lowering
 middle-age mortality while adding a large deficit in deaths at 80+ fails
 the age-specific count check.
 
@@ -449,6 +449,46 @@ day 730. It carries the validated scalar settings into the temporal fit,
 uses three seeds and at most 32 concurrent Slurm workers, and retains the
 adaptive count checks for the all-age totals from `dec14.toml`.
 
+## Faster temporal fitting on WCSS
+
+The fit keeps day 298 as a cumulative anchor and proceeds to day 312.
+Days 298 and 300 both fit the interval ending at 300 and, with one
+previous interval open for refitting, the interval ending at 270.
+The first horizon that uses the next interval is day 312.
+
+The fitted profile uses eight random starts and one trial per survivor.
+Once six survivors are available, the Bayesian budget per later round is
+14 candidates. With three seeds that is up to 42 simulations per round,
+compared with up to 84 using 16 random starts and three trials per
+survivor. The WCSS profile uses Bayesian batches of eight candidates
+and allows up to three rounds when the adaptive checks call for another
+attempt.
+
+To carry an existing fit into the smaller search, use a saved checkpoint
+with the profile that produced it. The preparation script creates a
+separate profile and output directory, preserves the completed horizon
+prefix, and removes day 300 only while it is a future horizon that
+fits the same temporal intervals as day 298. It preserves the
+checkpoint flags and the original scoring inputs for the warm start.
+Use the WCSS checkout and environment from the preceding section.
+
+```bash
+existing_run=/path/to/the/existing/start_wide_run
+DEC14_WARM_CHECKPOINT=$(find "$existing_run/fit/checkpoints" -maxdepth 1 -name 'stage_*.jls' -type f | sort | tail -n 1)
+DEC14_WARM_PROFILE=$("$DEC14_JULIA" --startup-file=no --project=. scripts/prepare_dec14_fast_fit.jl \
+  "$existing_run/fit_from_start.toml" "$DEC14_WARM_CHECKPOINT")
+export DEC14_WARM_PROFILE DEC14_WARM_CHECKPOINT
+
+sbatch --export=ALL --job-name=dec14-fast-fit --cpus-per-task=1 --mem=4G --time=1-00:00:00 \
+  --output=dec14-fast-fit-%j.log \
+  --wrap='exec "$DEC14_JULIA" --startup-file=no --project=. scripts/fit_launcher.jl "$DEC14_WARM_PROFILE" --warm-start "$DEC14_WARM_CHECKPOINT"'
+```
+
+Submit the continuation after the original controller leaves the queue.
+An accepted checkpoint advances to the next horizon. A checkpoint marked
+for review can retry its last horizon. Each candidate simulation still
+starts at simulation day zero.
+
 ## Cumulative checkpoints and adaptive tolerance
 
 At each fit horizon, record the signed cumulative count error for cases and
@@ -474,7 +514,7 @@ candidates by the size of their normalized phase errors. Recheck earlier
 accepted anchor limits whenever a candidate refits those periods.
 [Dec3 checkpoints](https://github.com/marcinb-pwr/dec3/tree/8323f1bfa9852e0ed8eedf0331047dd75cd2fe6a/checkpoints)
 
-The two-year profile retains the early horizons through day 300, then
+The two-year profile retains the early horizons through day 298, then
 fits at roughly 14-day intervals through day 730. Cumulative anchors
 at 120, 150, 210, 240 and 298 cover the first two waves and the low
 period where Dec3 stalled. Later anchors at 396, 480, 508, 606, 634, 704

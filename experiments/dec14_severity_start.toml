@@ -78,9 +78,8 @@ daily_age_80_plus_deaths = 20
 input_base_dir = "${MOCOSSIM_INPUT_DIR}"
 
 [starting_point.fit_overrides.search]
-bayesian_batch_size = 12
+bayesian_batch_size = 8
 max_rounds_per_horizon = 3
-trials_per_survivor = 3
 
 [starting_point.fit_overrides.execution]
 max_workers = 32

@@ -180,6 +180,20 @@ function _load_fit_config(path, raw)
      refit_previous_intervals=refit_previous_intervals, checkpoint_policy=checkpoint_policy)
 end
 
+function _relocate_fit_paths!(raw, source_profile, config, output_dir)
+    launcher = raw["launcher"]
+    for key in ("project_dir", "base_config", "input_base_dir", "advanced_cli", "julia_bin")
+        launcher[key] = getfield(config, Symbol(key))
+    end
+    launcher["output_dir"] = output_dir
+    search = get!(raw, "search", Dict{String,Any}())
+    search["checkpoint_dir"] = joinpath(output_dir, "checkpoints")
+    for metric in raw["metrics"]
+        metric["file"] = _config_path(dirname(abspath(source_profile)), metric["file"])
+    end
+    raw
+end
+
 """Fit a launcher TOML profile and export the best full-horizon JSON configuration."""
 function fit_launcher(path::AbstractString; resume_from::Union{Nothing,AbstractString}=nothing,
                       warm_start_from::Union{Nothing,AbstractString}=nothing)

@@ -386,18 +386,8 @@ end
 function _starting_fit_profile(plan, directory, seed_path)
     next = plan.next_profile
     next === nothing && return nothing
-    raw = deepcopy(next.raw)
-    launcher = raw["launcher"]
-    for key in ("project_dir", "input_base_dir", "advanced_cli", "julia_bin")
-        launcher[key] = getfield(next.config, Symbol(key))
-    end
-    launcher["base_config"] = seed_path
-    launcher["output_dir"] = joinpath(directory, "fit")
-    search = get!(raw, "search", Dict{String,Any}())
-    search["checkpoint_dir"] = joinpath(launcher["output_dir"], "checkpoints")
-    for metric in raw["metrics"]
-        metric["file"] = _config_path(dirname(next.path), metric["file"])
-    end
+    raw = _relocate_fit_paths!(deepcopy(next.raw), next.path, next.config, joinpath(directory, "fit"))
+    raw["launcher"]["base_config"] = seed_path
     execution = get!(raw, "execution", Dict{String,Any}())
     execution["backend"] = String(plan.fit.execution.backend)
     if plan.fit.execution.backend === :slurm
