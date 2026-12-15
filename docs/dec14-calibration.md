@@ -467,6 +467,50 @@ day 730. It carries the validated scalar settings into the temporal fit,
 uses three seeds and at most 32 concurrent Slurm workers, and retains the
 adaptive count checks for the all-age totals from `dec14.toml`.
 
+## Paired school and class contact search
+
+`experiments/dec14_school_start.toml` uses the saved candidate 70
+`starting_config.json` as its control. The experiment inherits the school
+calendar, death multiplier of 1.0, import schedule and temporal settings.
+`transmission_probabilities.class` controls the route through classmates.
+`transmission_probabilities.school` controls the route through the whole
+school membership, which can include classmates.
+
+The pilot evaluates eight sets of class, household and mild detection
+settings twice, at the control school coefficient and at a sampled
+coefficient. The control and three additional trials form a two-by-two
+comparison of school and class coefficients. The school range is 0.05
+to 0.30 and the class range is 0.05 to 0.36. Household transmission and
+mild detection vary within 0.18–0.27 and 0.105–0.20, respectively.
+
+The screen uses days 120, 240 and 298. Day 240 checks the spring period
+where the saved candidate 70 simulations undercounted detections.
+Validation adds a fresh seed and checks days 333–360. The profile uses
+the same six outcomes and count allowances as the severity experiment.
+It reports the two school coefficient groups separately and promotes the
+best passing candidate by its paired day-298 loss improvement. The pilot
+uses 20 configurations and up to 150 simulations. The optional wide
+search uses 60 configurations and up to 420 simulations.
+
+Use the WCSS environment from the severity experiment and point the
+profile to the original validated candidate 70.
+
+```bash
+export MOCOSSIM_STARTING_CONFIG=/path/to/original_start_wide_run/starting_config.json
+
+"$DEC14_JULIA" --startup-file=no --project=. scripts/search_starting_point.jl \
+  experiments/dec14_school_start.toml --check
+
+sbatch --export=ALL --job-name=dec14-school --cpus-per-task=1 --mem=4G --time=1-00:00:00 \
+  --output=dec14-school-%j.log \
+  --wrap='exec "$DEC14_JULIA" --startup-file=no --project=. scripts/search_starting_point.jl experiments/dec14_school_start.toml'
+```
+
+In `runs/dec14-school-start/`, use `matched_pairs` in
+`screen_result.json` to compare school coefficients at the same class,
+household and mild detection settings. The evidence includes the
+corresponding count errors for detections at ages 5–14 and 35–59.
+
 ## Faster temporal fitting on WCSS
 
 The fit keeps day 298 as a cumulative anchor and proceeds to day 312.
