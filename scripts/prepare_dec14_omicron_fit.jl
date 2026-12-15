@@ -3,7 +3,7 @@ using TOML
 
 const MTA = MocosSimTemporalAdjustment
 
-function prepare_omicron_fit(source_profile, checkpoint_path, launcher_dir)
+function prepare_omicron_fit(source_profile, checkpoint_path, launcher_dir; candidates_per_round=nothing)
     fit = load_fit_config(source_profile)
     isempty(fit.temporal) && error("The source profile must fit temporal parameters")
     saved = load_checkpoint(checkpoint_path)
@@ -26,6 +26,13 @@ function prepare_omicron_fit(source_profile, checkpoint_path, launcher_dir)
         delete!(search, key)
     end
     search["horizons"] = horizons
+    if candidates_per_round !== nothing
+        random_count = candidates_per_round - saved.options.survivors
+        random_count > 0 || error("The round budget must exceed the saved survivor count")
+        # Later temporal rounds divide random_starts by four and reserve slots for the survivors.
+        search["random_starts"] = saved.stage == 1 ? random_count : 4 * random_count
+        search["trials_per_survivor"] = 0
+    end
     get!(raw, "scoring", Dict{String,Any}())["recent_weight"] = 0.45
 
     directory = mktempdir(dirname(source_profile); prefix="fit_omicron_", cleanup=false)
@@ -40,8 +47,11 @@ function prepare_omicron_fit(source_profile, checkpoint_path, launcher_dir)
 
     println(stderr, "Day ", saved.horizon, " checkpoint accepted=", saved.accepted)
     println(stderr, "Future horizons ", horizons[saved.stage+1:end])
+    candidates_per_round === nothing || println(stderr, "Candidates per round up to ", candidates_per_round)
     println(path)
 end
 
-length(ARGS) == 3 || error("Usage: julia --project=. scripts/prepare_dec14_omicron_fit.jl FIT.toml CHECKPOINT.jls HAR_LAUNCHER_DIR")
-prepare_omicron_fit(abspath.(ARGS)...)
+length(ARGS) in (3, 4) ||
+    error("Usage: julia --project=. scripts/prepare_dec14_omicron_fit.jl FIT.toml CHECKPOINT.jls HAR_LAUNCHER_DIR [CANDIDATES_PER_ROUND]")
+candidates_per_round = length(ARGS) == 4 ? parse(Int, ARGS[4]) : nothing
+prepare_omicron_fit(abspath.(ARGS[1:3])...; candidates_per_round)
