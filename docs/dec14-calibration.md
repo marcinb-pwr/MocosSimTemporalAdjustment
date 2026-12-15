@@ -651,8 +651,9 @@ is evaluated over the entire 730-day prefix.
 Use the WCSS Julia and depot exports from the severity experiment. Create
 separate checkouts so existing jobs can continue using their current sources.
 Fetch the launcher hook directly from the [upstream pull request](https://github.com/marcinb-pwr/MocosSimLauncher/pull/4).
-Copy the manifest from the launcher checkout that already runs on WCSS to
-keep the same simulator pin and Julia dependencies.
+Copy the manifest and daily output writer into the new worktree to carry
+over the working WCSS dependencies and local output settings. Both files
+have the same upstream versions in the launcher PR and its base.
 
 ```bash
 dec14_wcss="$HOME/1.7.0-school_class"
@@ -661,7 +662,8 @@ dec14_launcher="$dec14_wcss/MocosSimLauncher"
 if [ ! -e "$dec14_launcher-household/.git" ]; then
   git -C "$dec14_launcher" fetch https://github.com/marcinb-pwr/MocosSimLauncher.git refs/pull/4/head &&
   git -C "$dec14_launcher" worktree add --detach "$dec14_launcher-household" FETCH_HEAD &&
-  cp "$dec14_launcher/Manifest.toml" "$dec14_launcher-household/Manifest.toml"
+  cp "$dec14_launcher/Manifest.toml" "$dec14_launcher-household/Manifest.toml" &&
+  cp "$dec14_launcher/src/outputs/daily_trajectories.jl" "$dec14_launcher-household/src/outputs/daily_trajectories.jl"
 fi
 export MOCOSSIM_LAUNCHER_DIR="$dec14_launcher-household"
 export MOCOSSIM_INPUT_DIR="$dec14_source/experiments"
