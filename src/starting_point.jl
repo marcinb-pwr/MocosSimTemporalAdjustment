@@ -16,6 +16,50 @@ function _starting_design(rng, parameters, center, integers, count, radius)
     points
 end
 
+function _starting_values(parameters, integers, defaults, overrides, label)
+    overrides isa AbstractDict || throw(ArgumentError("$label must be a table of parameter values"))
+    _reject_unknown(overrides, getfield.(parameters, :name), label)
+    values = Dict{Symbol,Float64}()
+    for p in parameters
+        value = get(overrides, String(p.name), defaults[p.name])
+        value isa Real && p.lower <= value <= p.upper &&
+            (!(p.name in integers) || isinteger(value)) ||
+            throw(ArgumentError("$label value for $(p.name) is outside the search bounds or nonintegral"))
+        values[p.name] = Float64(value)
+    end
+    values
+end
+
+function _starting_fit_template(path, settings, metrics, baseline)
+    use_starting_metrics = get(settings, "fit_use_starting_metrics", false)
+    use_starting_metrics isa Bool ||
+        throw(ArgumentError("starting_point.fit_use_starting_metrics must be a boolean"))
+    overrides = get(settings, "fit_overrides", Dict{String,Any}())
+    overrides isa AbstractDict || throw(ArgumentError("starting_point.fit_overrides must be a table"))
+    if !haskey(settings, "fit_profile")
+        !use_starting_metrics && isempty(overrides) ||
+            throw(ArgumentError("fit metric or setting overrides require starting_point.fit_profile"))
+        return nothing
+    end
+
+    base = dirname(abspath(path))
+    next_path = _config_path(base, settings["fit_profile"])
+    raw = TOML.parsefile(next_path)
+    _reject_unknown(overrides, ("launcher", "search", "execution"), "starting_point.fit_overrides")
+    for (section, changes) in overrides
+        changes isa AbstractDict || throw(ArgumentError("fit_overrides.$section must be a table"))
+        merge!(get!(raw, section, Dict{String,Any}()), changes)
+    end
+    if use_starting_metrics
+        raw["metrics"] = [merge(metric, Dict("file" => _config_path(base, metric["file"])))
+                          for metric in metrics]
+    end
+    next_fit = _load_fit_config(next_path, raw)
+    next_fit.evaluator.config.base_config == baseline ||
+        throw(ArgumentError("fit_profile must use the same baseline as the starting point search"))
+    (; path=next_path, config=next_fit.evaluator.config, raw)
+end
+
 function _starting_point_plan(path; wide::Bool=false)
     raw = TOML.parsefile(path)
     settings = pop!(raw, "starting_point", nothing)
@@ -35,7 +79,9 @@ function _starting_point_plan(path; wide::Bool=false)
         end
     end
     _reject_unknown(settings, ("validation_repetitions", "validation_min_pairs", "minimum_improvement",
-        "max_score_regression", "relative_count_allowance", "count_floors", "fit_profile"),
+        "max_score_regression", "relative_count_allowance", "count_floors", "control", "trials",
+        "paired_parameter",
+        "fit_profile", "fit_use_starting_metrics", "fit_overrides"),
         "starting_point")
     fit = _load_fit_config(path, raw)
     evaluator, options = fit.evaluator, fit.options
@@ -80,13 +126,26 @@ function _starting_point_plan(path; wide::Bool=false)
     _reject_unknown(floors, getfield.(evaluator.targets, :name), "starting_point.count_floors")
     all(x -> x isa Real && isfinite(x) && x >= 0, values(floors)) ||
         throw(ArgumentError("count floors must be finite and nonnegative"))
-    center = Dict(p.name => Float64(_get_path(evaluator.base, evaluator.parameter_paths[p.name]))
-                  for p in fit.parameters)
+    baseline_values = Dict(p.name => _get_path(evaluator.base, evaluator.parameter_paths[p.name])
+                           for p in fit.parameters)
     integers = evaluator.integer_parameters
-    for p in fit.parameters
-        p.lower <= center[p.name] <= p.upper &&
-            (!(p.name in integers) || isinteger(center[p.name])) ||
-            throw(ArgumentError("baseline value for $(p.name) is outside the search bounds or nonintegral"))
+    center = _starting_values(fit.parameters, integers, baseline_values,
+        get(settings, "control", Dict{String,Any}()), "starting_point.control")
+    trials = get(settings, "trials", [])
+    trials isa AbstractVector || throw(ArgumentError("starting_point.trials must be an array of tables"))
+    length(trials) <= options.random_starts ||
+        throw(ArgumentError("starting_point.trials count exceeds search.random_starts"))
+    fixed = [_starting_values(fit.parameters, integers, center, values, "starting_point.trials[$i]")
+             for (i, values) in enumerate(trials)]
+    nrandom = options.random_starts - length(fixed)
+    paired_parameter = get(settings, "paired_parameter", nothing)
+    if paired_parameter !== nothing
+        paired_parameter isa AbstractString && haskey(center, Symbol(paired_parameter)) ||
+            throw(ArgumentError("starting_point.paired_parameter must name a searched parameter"))
+        paired_parameter = Symbol(paired_parameter)
+        nrandom >= 2 && iseven(nrandom) && options.survivors >= 2 ||
+            throw(ArgumentError("paired search needs an even number of random trial slots and at least two finalists"))
+        nrandom ÷= 2
     end
 
     rng = MersenneTwister(options.seed)
@@ -95,10 +154,18 @@ function _starting_point_plan(path; wide::Bool=false)
         seed = rand(rng, 1:typemax(Int32))
         seed in seeds || push!(seeds, seed)
     end
-    nlocal = options.random_starts ÷ 2
+    nlocal = nrandom ÷ 2
     near = _starting_design(rng, fit.parameters, center, integers, nlocal, options.initial_radius)
-    broad = _starting_design(rng, fit.parameters, center, integers, options.random_starts - nlocal, Inf)
-    proposals = unique(vcat([center], near, broad))
+    broad = _starting_design(rng, fit.parameters, center, integers, nrandom - nlocal, Inf)
+    proposals = vcat([center], fixed, near, broad)
+    if paired_parameter !== nothing
+        control_value = center[paired_parameter]
+        any(values -> values[paired_parameter] != control_value, proposals) ||
+            throw(ArgumentError("the design produced no alternative value for $paired_parameter"))
+        append!(proposals, [merge(values, Dict(paired_parameter => control_value))
+                            for values in vcat(near, broad)])
+    end
+    unique!(proposals)
     length(proposals) > 1 || throw(ArgumentError("the design produced no alternative to the baseline"))
     screen_seeds = seeds[1:options.repetitions]
     fresh_seeds = seeds[options.repetitions+1:end]
@@ -113,15 +180,8 @@ function _starting_point_plan(path; wide::Bool=false)
     max_screen = screen_tasks * length(screen_horizons)
     max_validation = (1 + max_finalists) * validation_runs_per_candidate
 
-    next_profile = nothing
-    if haskey(settings, "fit_profile")
-        next_path = _config_path(dirname(abspath(path)), settings["fit_profile"])
-        next_fit = load_fit_config(next_path)
-        next_fit.evaluator.config.base_config == evaluator.config.base_config ||
-            throw(ArgumentError("fit_profile must use the same baseline as the starting point search"))
-        next_profile = (; path=next_path, config=next_fit.evaluator.config)
-    end
-    (; fit, proposals, screen_seeds, fresh_seeds, validation_seeds, screen_horizons, validation_horizons,
+    next_profile = _starting_fit_template(path, settings, raw["metrics"], evaluator.config.base_config)
+    (; fit, proposals, paired_parameter, screen_seeds, fresh_seeds, validation_seeds, screen_horizons, validation_horizons,
        screen_pairs, validation_pairs, validation_majority, minimum_improvement, max_score_regression,
        relative_count_allowance, floors, max_finalists, screen_tasks, validation_tasks,
        validation_runs_per_candidate, max_screen, max_validation, next_profile)
@@ -273,6 +333,46 @@ _starting_regression(plan, evidence) =
     evidence.median_delta > plan.max_score_regression ||
     any(c -> c.added_error > c.allowance, evidence.count_errors)
 
+_starting_at_control(plan, row) =
+    row.values[plan.paired_parameter] == first(plan.proposals)[plan.paired_parameter]
+
+function _starting_shortlist(plan, candidates)
+    ranked = filter(r -> r.complete, candidates[2:end])
+    sort!(ranked; by=r -> (any(e -> _starting_regression(plan, e), r.evidence), r.average_delta))
+    n = min(length(ranked), plan.max_finalists)
+    plan.paired_parameter === nothing && return first(ranked, n)
+    fixed = filter(r -> _starting_at_control(plan, r), ranked)
+    varied = filter(r -> !_starting_at_control(plan, r), ranked)
+    reserved = vcat(first(fixed, min(length(fixed), cld(n, 2))),
+                    first(varied, min(length(varied), fld(n, 2))))
+    selected = Set(getfield.(reserved, :index))
+    remaining = first([r.index for r in ranked if r.index ∉ selected], n - length(reserved))
+    union!(selected, remaining)
+    filter(r -> r.index in selected, ranked)
+end
+
+function _starting_screen_pairs(plan, candidates)
+    parameter = plan.paired_parameter
+    parameter === nothing && return []
+    center = first(plan.proposals)[parameter]
+    control_value = Dict(parameter => center)
+    fixed = Dict(r.values => r for r in candidates if r.values[parameter] == center)
+    pairs = []
+    for r in candidates
+        r.values[parameter] == center && continue
+        counterpart = get(fixed, merge(r.values, control_value), nothing)
+        counterpart === nothing && continue
+        evidence = [begin
+            deltas = [fixed_delta === nothing || varied_delta === nothing ? nothing : varied_delta - fixed_delta
+                      for (fixed_delta, varied_delta) in zip(fixed_run.deltas, varied_run.deltas)]
+            (; horizon=fixed_run.horizon, deltas,
+               median_delta=all(!isnothing, deltas) ? median(deltas) : nothing)
+        end for (fixed_run, varied_run) in zip(counterpart.evidence, r.evidence)]
+        push!(pairs, (; fixed_index=counterpart.index, varied_index=r.index, evidence))
+    end
+    pairs
+end
+
 function _starting_validated(plan, row)
     row.complete || return false
     main = row.evidence[end-1]
@@ -286,7 +386,7 @@ end
 function _starting_fit_profile(plan, directory, seed_path)
     next = plan.next_profile
     next === nothing && return nothing
-    raw = TOML.parsefile(next.path)
+    raw = deepcopy(next.raw)
     launcher = raw["launcher"]
     for key in ("project_dir", "input_base_dir", "advanced_cli", "julia_bin")
         launcher[key] = getfield(next.config, Symbol(key))
@@ -335,6 +435,13 @@ function search_starting_point(path::AbstractString; check::Bool=false, wide::Bo
     println("Screen evaluates $(length(plan.proposals)) configurations including control × ",
         "$(length(plan.screen_seeds)) paired seeds × $(length(plan.screen_horizons)) horizons ",
         "$(plan.screen_horizons) = $(plan.max_screen) simulations")
+    if plan.paired_parameter !== nothing
+        parameter = plan.paired_parameter
+        center = first(plan.proposals)[parameter]
+        fixed_count = count(values -> values[parameter] == center, plan.proposals)
+        println("Comparison for $parameter: $fixed_count configurations at $center ",
+                "(including control), $(length(plan.proposals) - fixed_count) with varied values")
+    end
     println("Validation reuses screening results and adds $(length(plan.fresh_seeds)) fresh seed(s) ",
         "at $(plan.screen_horizons). It runs all $(length(plan.validation_seeds)) seeds at day ",
         "$(last(plan.validation_horizons)) for up to $(plan.max_finalists) finalists and control. ",
@@ -369,12 +476,11 @@ function search_starting_point(path::AbstractString; check::Bool=false, wide::Bo
     screen_directory = joinpath(directory, "screen")
     screen = _starting_stage(plan, collect(eachindex(plan.proposals)), plan.screen_horizons,
         plan.screen_seeds, plan.screen_pairs, screen_directory; previous_directory=previous_screen)
-    shortlist = filter(r -> r.complete, screen.candidates[2:end])
-    sort!(shortlist; by=r -> (any(e -> _starting_regression(plan, e), r.evidence), r.average_delta))
-    resize!(shortlist, min(length(shortlist), fit.options.survivors))
+    shortlist = _starting_shortlist(plan, screen.candidates)
     _write_json(joinpath(directory, "screen_result.json"),
         (; seeds=plan.screen_seeds, minimum_pairs=plan.screen_pairs, candidates=screen.candidates,
-           finalists=getfield.(shortlist, :index)))
+           finalists=getfield.(shortlist, :index), paired_parameter=plan.paired_parameter,
+           matched_pairs=_starting_screen_pairs(plan, screen.candidates)))
 
     validation_stage = isempty(shortlist) ? (; candidates=[], reused=0) :
         _starting_stage(plan, vcat(1, getfield.(shortlist, :index)), plan.validation_horizons,
@@ -384,7 +490,11 @@ function search_starting_point(path::AbstractString; check::Bool=false, wide::Bo
     reused_simulations = screen.reused + validation_stage.reused
     winners = filter(r -> r.index != 1 && _starting_validated(plan, r), validation)
     sort!(winners; by=r -> (r.evidence[end-1].median_delta, r.average_delta))
-    winner = isempty(winners) ? nothing : first(winners)
+    fixed_winner = plan.paired_parameter === nothing ? nothing :
+        findfirst(r -> _starting_at_control(plan, r), winners)
+    varied_winner = plan.paired_parameter === nothing ? nothing :
+        findfirst(r -> !_starting_at_control(plan, r), winners)
+    winner = isempty(winners) ? nothing : winners[something(fixed_winner, 1)]
     status = if winner !== nothing
         "validated"
     elseif isempty(validation) || any(r -> !r.complete, validation)
@@ -401,6 +511,10 @@ function search_starting_point(path::AbstractString; check::Bool=false, wide::Bo
     end
     _write_json(joinpath(directory, "starting_point_result.json"),
         (; status, profile=abspath(path), wide, resume_from, baseline=fit.evaluator.config.base_config,
+           control_values=first(plan.proposals),
+           paired_parameter=plan.paired_parameter,
+           best_fixed_index=fixed_winner === nothing ? nothing : winners[fixed_winner].index,
+           best_varied_index=varied_winner === nothing ? nothing : winners[varied_winner].index,
            selected_index=winner === nothing ? 1 : winner.index, seed_path, fit_profile,
            planned_simulations=plan.max_screen + plan.max_validation,
            scheduled_simulations=plan.max_screen + length(validation) * plan.validation_runs_per_candidate -

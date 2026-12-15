@@ -377,6 +377,78 @@ The controller retries transient `squeue` socket timeouts while collecting
 worker reports. After five consecutive retries, a further timeout stops the
 controller and triggers array cancellation.
 
+## WCSS search for a severity adjustment from candidate 70
+
+`experiments/dec14_severity_start.toml` reconstructs candidate 70 from
+`dec14.json` and uses it as the paired control. The school calendar, import
+schedule, initial temporal vectors and hospitalization multiplier come
+from the baseline. The search varies age coupling, household and class
+transmission, mild detection, and tracing. It retains the previous bounds
+for those parameters with a lower class bound of 0.08 to explore below
+candidate 70's value of 0.151.
+
+The wide search makes 48 draws of those five settings. Each draw is
+evaluated with `death_multiplier = 1.0` and at a sampled multiplier in
+[0.40, 1.20], using the same two screening seeds in both cases. Three
+additional trials change the multiplier alone at candidate 70's settings.
+With the control this makes 100 configurations. The pilot has eight
+matched draws and the same three severity-only trials, for 20 configurations.
+
+Screening uses days 120 and 298. Validation reserves places for both fixed
+and varied multipliers, adds a fresh seed at both screening horizons, and
+checks days 333–360 on all three seeds. The wide search schedules up to 450
+simulations, with up to 100 active array tasks. The pilot schedules up to
+105, with up to six active tasks. The outputs contain daily counts and logs.
+
+The score includes total detections and deaths and four age series.
+Detections at ages 5–14 and 35–59 and deaths at ages 35–59 and 80+
+each get weight 0.25, with weight 1.0 for each total. Validation compares
+signed count errors for each target, using the same relative allowance
+and count floors as in the starting point procedure above. Lowering
+middle-age mortality while adding a large deficit in deaths at 80+ fails
+the age-specific count check.
+
+Use a separate checkout on WCSS and point it to the existing Saxony data
+with `MOCOSSIM_INPUT_DIR`. The two projects use the same Julia 1.7.0
+depot already configured for the original run.
+
+```bash
+source_repo="$HOME/1.7.0-school_class/MocosSimTemporalAdjustment"
+severity_checkout="$HOME/1.7.0-school_class/MocosSimTemporalAdjustment-severity"
+git -C "$source_repo" fetch origin codex/dec14-severity-start
+GIT_LFS_SKIP_SMUDGE=1 git -C "$source_repo" worktree add --detach "$severity_checkout" FETCH_HEAD
+cd "$severity_checkout"
+
+export DEC14_JULIA="$HOME/1.7.0-school_class/julia-1.7.0/bin/julia"
+export JULIA_DEPOT_PATH="$HOME/.julia-1.7.0:"
+export JULIA_LOAD_PATH="@:@stdlib"
+export MOCOSSIM_LAUNCHER_DIR="$HOME/1.7.0-school_class/MocosSimLauncher"
+export MOCOSSIM_INPUT_DIR="$source_repo/experiments"
+
+"$DEC14_JULIA" --startup-file=no --project=. scripts/search_starting_point.jl \
+  experiments/dec14_severity_start.toml --wide --check
+
+sbatch --export=ALL --job-name=dec14-severity --cpus-per-task=1 --mem=4G --time=1-00:00:00 \
+  --output=dec14-severity-%j.log \
+  --wrap='exec "$DEC14_JULIA" --startup-file=no --project=. scripts/search_starting_point.jl experiments/dec14_severity_start.toml --wide'
+```
+
+`Starting point reports in ...` in the controller log gives the directory
+under `runs/dec14-severity-start/`. In `screen_result.json`, each entry in
+`matched_pairs` compares the two multipliers with the other five parameters
+and seeds held fixed. A negative `median_delta` favors the varied value.
+In `starting_point_result.json`, `best_fixed_index` and
+`best_varied_index` identify the best passing candidate in each group.
+Compare their `values` with `control_values` to see which contact,
+detection and tracing settings moved. A passing candidate at 1.0 takes
+precedence for the fit handoff. If only a varied candidate passes, the
+handoff uses its value. If none pass, the report retains candidate 70.
+
+The generated `fit_from_start.toml` scores the same six targets through
+day 730. It carries the validated scalar settings into the temporal fit,
+uses three seeds and at most 32 concurrent Slurm workers, and retains the
+adaptive count checks for the all-age totals from `dec14.toml`.
+
 ## Cumulative checkpoints and adaptive tolerance
 
 At each fit horizon, record the signed cumulative count error for cases and

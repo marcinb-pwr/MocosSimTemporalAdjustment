@@ -1,0 +1,153 @@
+# Compare death_multiplier = 1 with joint changes in severity, contacts,
+# detection and tracing. Reconstruct the exact #70 control from dec14.json.
+[launcher]
+project_dir = "${MOCOSSIM_LAUNCHER_DIR}"
+base_config = "dec14.json"
+input_base_dir = "${MOCOSSIM_INPUT_DIR}"
+output_dir = "../runs/dec14-severity-start"
+threads = 1
+num_trajectories = 1
+timeout_seconds = 7200.0
+compiled_modules = true
+write_summary = false
+
+[execution]
+backend = "slurm"
+max_workers = 6
+progress = true
+progress_interval_seconds = 30.0
+
+[execution.slurm]
+cpus_per_task = 1
+memory = "6G"
+time_limit = "02:15:00"
+poll_interval_seconds = 10.0
+# sbatch_args = ["--account=YOUR_ACCOUNT", "--partition=YOUR_PARTITION"]
+
+[search]
+# Day 120 reviews the first major wave. Day 298 reviews the later divergence.
+horizons = [120, 298, 360]
+random_starts = 19
+initial_radius = 0.15
+survivors = 4
+repetitions = 2
+min_successful_replicates = 2
+seed = 2026121501
+
+[starting_point]
+paired_parameter = "initial_conditions.death_multiplier"
+validation_repetitions = 1
+minimum_improvement = 0.02
+max_score_regression = 0.03
+relative_count_allowance = 0.05
+fit_profile = "dec14.toml"
+fit_use_starting_metrics = true
+
+[starting_point.control]
+"transmission_probabilities.age_coupling_param" = 0.5244
+"transmission_probabilities.household" = 0.18389999999999998
+"transmission_probabilities.class" = 0.15100000000000002
+"mild_detection_prob" = 0.14395
+"contact_tracing.probability" = 0.4225
+"initial_conditions.death_multiplier" = 1.0
+
+# These trials change severity alone at the #70 contact and detection settings.
+[[starting_point.trials]]
+"initial_conditions.death_multiplier" = 0.45
+
+[[starting_point.trials]]
+"initial_conditions.death_multiplier" = 0.70
+
+[[starting_point.trials]]
+"initial_conditions.death_multiplier" = 1.15
+
+[starting_point.wide]
+random_starts = 99
+survivors = 9
+max_workers = 100
+
+[starting_point.count_floors]
+daily_detections = 150
+daily_deaths = 20
+daily_age_05_14_detections = 75
+daily_age_35_59_detections = 100
+daily_age_35_59_deaths = 10
+daily_age_80_plus_deaths = 20
+
+[starting_point.fit_overrides.launcher]
+input_base_dir = "${MOCOSSIM_INPUT_DIR}"
+
+[starting_point.fit_overrides.search]
+bayesian_batch_size = 12
+max_rounds_per_horizon = 3
+trials_per_survivor = 3
+
+[starting_point.fit_overrides.execution]
+max_workers = 32
+
+[scoring]
+smoothing_days = 7
+recent_days = 28
+recent_weight = 0.25
+bias_weight = 0.35
+recent_scale_floor_fraction = 0.25
+
+[[metrics]]
+name = "daily_detections"
+file = "../gt/daily_age_total_detections.csv"
+weight = 1.0
+
+[[metrics]]
+name = "daily_deaths"
+file = "../gt/daily_age_total_deaths.csv"
+weight = 1.0
+
+[[metrics]]
+name = "daily_age_05_14_detections"
+file = "../gt/daily_age_05_14_detections.csv"
+weight = 0.25
+
+[[metrics]]
+name = "daily_age_35_59_detections"
+file = "../gt/daily_age_35_59_detections.csv"
+weight = 0.25
+
+[[metrics]]
+name = "daily_age_35_59_deaths"
+file = "../gt/daily_age_35_59_deaths.csv"
+weight = 0.25
+
+[[metrics]]
+name = "daily_age_80_plus_deaths"
+file = "../gt/daily_age_80_plus_deaths.csv"
+weight = 0.25
+
+[[parameters]]
+path = "initial_conditions.death_multiplier"
+lower = 0.40
+upper = 1.20
+
+[[parameters]]
+path = "transmission_probabilities.age_coupling_param"
+lower = 0.43
+upper = 0.59
+
+[[parameters]]
+path = "transmission_probabilities.household"
+lower = 0.18
+upper = 0.31
+
+[[parameters]]
+path = "transmission_probabilities.class"
+lower = 0.08
+upper = 0.36
+
+[[parameters]]
+path = "mild_detection_prob"
+lower = 0.105
+upper = 0.20
+
+[[parameters]]
+path = "contact_tracing.probability"
+lower = 0.20
+upper = 0.45
