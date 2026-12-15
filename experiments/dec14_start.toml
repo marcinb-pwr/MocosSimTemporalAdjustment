@@ -34,6 +34,7 @@ min_successful_replicates = 2
 seed = 2026121401
 
 [starting_point]
+objective = "cumulative_counts"
 # Add one fresh seed to the two screening seeds, for three total.
 validation_repetitions = 1
 # Minimum paired-median loss reduction at the last screening horizon.
@@ -52,13 +53,6 @@ max_workers = 100
 [starting_point.count_floors]
 daily_detections = 150
 daily_deaths = 20
-
-[scoring]
-smoothing_days = 7
-recent_days = 28
-recent_weight = 0.25
-bias_weight = 0.35
-recent_scale_floor_fraction = 0.25
 
 [[metrics]]
 name = "daily_detections"

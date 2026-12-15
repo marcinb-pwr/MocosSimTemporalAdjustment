@@ -34,6 +34,7 @@ initial_radius = 0.15
 seed = 2026121502
 
 [starting_point]
+objective = "cumulative_counts"
 paired_parameter = "transmission_probabilities.school"
 prefer_control_value = false
 validation_repetitions = 1
@@ -78,13 +79,6 @@ max_rounds_per_horizon = 3
 
 [starting_point.fit_overrides.execution]
 max_workers = 32
-
-[scoring]
-smoothing_days = 7
-recent_days = 28
-recent_weight = 0.25
-bias_weight = 0.35
-recent_scale_floor_fraction = 0.25
 
 [[metrics]]
 name = "daily_detections"
