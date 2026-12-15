@@ -80,7 +80,7 @@ function _starting_point_plan(path; wide::Bool=false)
     end
     _reject_unknown(settings, ("validation_repetitions", "validation_min_pairs", "minimum_improvement",
         "max_score_regression", "relative_count_allowance", "count_floors", "control", "trials",
-        "paired_parameter", "prefer_control_value",
+        "paired_parameter", "paired_values", "prefer_control_value",
         "fit_profile", "fit_use_starting_metrics", "fit_overrides"),
         "starting_point")
     fit = _load_fit_config(path, raw)
@@ -139,6 +139,7 @@ function _starting_point_plan(path; wide::Bool=false)
              for (i, values) in enumerate(trials)]
     nrandom = options.random_starts - length(fixed)
     paired_parameter = get(settings, "paired_parameter", nothing)
+    paired_values = get(settings, "paired_values", nothing)
     prefer_control_value = get(settings, "prefer_control_value", true)
     prefer_control_value isa Bool ||
         throw(ArgumentError("starting_point.prefer_control_value must be a boolean"))
@@ -146,6 +147,26 @@ function _starting_point_plan(path; wide::Bool=false)
         paired_parameter isa AbstractString && haskey(center, Symbol(paired_parameter)) ||
             throw(ArgumentError("starting_point.paired_parameter must name a searched parameter"))
         paired_parameter = Symbol(paired_parameter)
+    end
+    if paired_values !== nothing
+        paired_parameter !== nothing ||
+            throw(ArgumentError("starting_point.paired_values requires paired_parameter"))
+        paired_values isa AbstractVector && length(paired_values) >= 2 ||
+            throw(ArgumentError("starting_point.paired_values needs at least two values"))
+        control_value = center[paired_parameter]
+        levels = [_starting_values(fit.parameters, integers, center,
+                      Dict(String(paired_parameter) => value), "starting_point.paired_values")[paired_parameter]
+                  for value in paired_values]
+        allunique(levels) && control_value in levels ||
+            throw(ArgumentError("starting_point.paired_values must be distinct and include the control value"))
+        all(values -> values[paired_parameter] == control_value, fixed) ||
+            throw(ArgumentError("starting_point.trials must leave the paired parameter at the control value when using paired_values"))
+        paired_values = vcat(control_value, filter(!=(control_value), levels))
+        contexts, remainder = divrem(options.random_starts + 1, length(paired_values))
+        nrandom = contexts - 1 - length(fixed)
+        remainder == 0 && nrandom >= 0 ||
+            throw(ArgumentError("search.random_starts + 1 must cover the control and trial contexts at every paired value"))
+    elseif paired_parameter !== nothing
         nrandom >= 2 && iseven(nrandom) && options.survivors >= 2 ||
             throw(ArgumentError("paired search needs an even number of random trial slots and at least two finalists"))
         nrandom ÷= 2
@@ -158,10 +179,14 @@ function _starting_point_plan(path; wide::Bool=false)
         seed in seeds || push!(seeds, seed)
     end
     nlocal = nrandom ÷ 2
-    near = _starting_design(rng, fit.parameters, center, integers, nlocal, options.initial_radius)
-    broad = _starting_design(rng, fit.parameters, center, integers, nrandom - nlocal, Inf)
+    sampled = paired_values === nothing ? fit.parameters : filter(p -> p.name != paired_parameter, fit.parameters)
+    near = _starting_design(rng, sampled, center, integers, nlocal, options.initial_radius)
+    broad = _starting_design(rng, sampled, center, integers, nrandom - nlocal, Inf)
     proposals = vcat([center], fixed, near, broad)
-    if paired_parameter !== nothing
+    if paired_values !== nothing
+        proposals = [merge(values, Dict(paired_parameter => level))
+                     for values in proposals for level in paired_values]
+    elseif paired_parameter !== nothing
         control_value = center[paired_parameter]
         any(values -> values[paired_parameter] != control_value, proposals) ||
             throw(ArgumentError("the design produced no alternative value for $paired_parameter"))
@@ -184,7 +209,7 @@ function _starting_point_plan(path; wide::Bool=false)
     max_validation = (1 + max_finalists) * validation_runs_per_candidate
 
     next_profile = _starting_fit_template(path, settings, raw["metrics"], evaluator.config.base_config)
-    (; fit, proposals, paired_parameter, prefer_control_value, screen_seeds, fresh_seeds, validation_seeds,
+    (; fit, proposals, paired_parameter, paired_values, prefer_control_value, screen_seeds, fresh_seeds, validation_seeds,
        screen_horizons, validation_horizons,
        screen_pairs, validation_pairs, validation_majority, minimum_improvement, max_score_regression,
        relative_count_allowance, floors, max_finalists, screen_tasks, validation_tasks,
@@ -429,7 +454,7 @@ function _starting_shortlist(plan, candidates)
     filter(r -> r.index in selected, ranked)
 end
 
-function _starting_screen_pairs(plan, candidates)
+function _starting_matched_pairs(plan, candidates)
     parameter = plan.paired_parameter
     parameter === nothing && return []
     center = first(plan.proposals)[parameter]
@@ -543,10 +568,16 @@ function search_starting_point(path::AbstractString; check::Bool=false, wide::Bo
         "$(plan.screen_horizons) = $(plan.max_screen) simulations")
     if plan.paired_parameter !== nothing
         parameter = plan.paired_parameter
-        center = first(plan.proposals)[parameter]
-        fixed_count = count(values -> values[parameter] == center, plan.proposals)
-        println("Comparison for $parameter: $fixed_count configurations at $center ",
-                "(including control), $(length(plan.proposals) - fixed_count) with varied values")
+        if plan.paired_values === nothing
+            center = first(plan.proposals)[parameter]
+            fixed_count = count(values -> values[parameter] == center, plan.proposals)
+            println("Comparison for $parameter: $fixed_count configurations at $center ",
+                    "(including control), $(length(plan.proposals) - fixed_count) with varied values")
+        else
+            groups = ["$(count(values -> values[parameter] == level, plan.proposals)) at $level"
+                      for level in plan.paired_values]
+            println("Comparison for $parameter: ", join(groups, ", "), " (including control)")
+        end
     end
     println("Validation reuses screening results and adds $(length(plan.fresh_seeds)) fresh seed(s) ",
         "at $(plan.screen_horizons). It runs all $(length(plan.validation_seeds)) seeds at day ",
@@ -588,7 +619,7 @@ function search_starting_point(path::AbstractString; check::Bool=false, wide::Bo
     _write_json(joinpath(directory, "screen_result.json"),
         (; seeds=plan.screen_seeds, minimum_pairs=plan.screen_pairs, candidates=screen.candidates,
            finalists=getfield.(shortlist, :index), paired_parameter=plan.paired_parameter,
-           matched_pairs=_starting_screen_pairs(plan, screen.candidates)))
+           paired_values=plan.paired_values, matched_pairs=_starting_matched_pairs(plan, screen.candidates)))
 
     validation_stage = isempty(shortlist) ? (; candidates=[], reused=0, recovered=0) :
         _starting_stage(plan, vcat(1, getfield.(shortlist, :index)), plan.validation_horizons,
@@ -622,6 +653,7 @@ function search_starting_point(path::AbstractString; check::Bool=false, wide::Bo
         (; status, profile=abspath(path), wide, resume_from, baseline=fit.evaluator.config.base_config,
            control_values=first(plan.proposals),
            paired_parameter=plan.paired_parameter,
+           paired_values=plan.paired_values,
            prefer_control_value=plan.prefer_control_value,
            best_fixed_index=fixed_winner === nothing ? nothing : winners[fixed_winner].index,
            best_varied_index=varied_winner === nothing ? nothing : winners[varied_winner].index,
@@ -634,6 +666,7 @@ function search_starting_point(path::AbstractString; check::Bool=false, wide::Bo
            minimum_pairs=plan.validation_pairs,
            minimum_improving_seeds=plan.validation_majority,
            plan.minimum_improvement, plan.max_score_regression, candidates=validation,
+           matched_pairs=_starting_matched_pairs(plan, validation),
            passing_candidates=getfield.(winners, :index)))
     (; status, directory, seed_path, fit_profile)
 end
