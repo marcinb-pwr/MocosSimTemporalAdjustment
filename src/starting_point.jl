@@ -30,7 +30,7 @@ function _starting_values(parameters, integers, defaults, overrides, label)
     values
 end
 
-function _starting_fit_template(path, settings, metrics, baseline)
+function _starting_fit_template(path, settings, metrics, baseline::LauncherConfig)
     use_starting_metrics = get(settings, "fit_use_starting_metrics", false)
     use_starting_metrics isa Bool ||
         throw(ArgumentError("starting_point.fit_use_starting_metrics must be a boolean"))
@@ -50,12 +50,13 @@ function _starting_fit_template(path, settings, metrics, baseline)
         changes isa AbstractDict || throw(ArgumentError("fit_overrides.$section must be a table"))
         merge!(get!(raw, section, Dict{String,Any}()), changes)
     end
+    baseline.write_household_attack_rate && get!(raw["launcher"], "write_household_attack_rate", true)
     if use_starting_metrics
         raw["metrics"] = [merge(metric, Dict("file" => _config_path(base, metric["file"])))
                           for metric in metrics]
     end
     next_fit = _load_fit_config(next_path, raw)
-    next_fit.evaluator.config.base_config == baseline ||
+    next_fit.evaluator.config.base_config == baseline.base_config ||
         throw(ArgumentError("fit_profile must use the same baseline as the starting point search"))
     (; path=next_path, config=next_fit.evaluator.config, raw)
 end
@@ -208,7 +209,7 @@ function _starting_point_plan(path; wide::Bool=false)
     max_screen = screen_tasks * length(screen_horizons)
     max_validation = (1 + max_finalists) * validation_runs_per_candidate
 
-    next_profile = _starting_fit_template(path, settings, raw["metrics"], evaluator.config.base_config)
+    next_profile = _starting_fit_template(path, settings, raw["metrics"], evaluator.config)
     (; fit, proposals, paired_parameter, paired_values, prefer_control_value, screen_seeds, fresh_seeds, validation_seeds,
        screen_horizons, validation_horizons,
        screen_pairs, validation_pairs, validation_majority, minimum_improvement, max_score_regression,
@@ -324,7 +325,7 @@ function _starting_saved_runs(evaluator, directory, proposals, day, seeds; retry
                 recovered = true
             end
             score = try
-                _score_launcher_output(evaluator, report, daily, day, values, seed)
+                _score_launcher_output(evaluator, report, daily, day, values, seed; reused=true)
             catch err
                 err isa InterruptException && rethrow()
                 @debug "Could not score saved startup result" daily exception=err
@@ -353,7 +354,7 @@ function _write_reused_starting_reports(evaluator, output, saved, day; rescore=t
         report = run.report
         if rescore && report["status"] == "completed"
             daily = joinpath(run.source, "output_daily.jld2")
-            score = _score_launcher_output(evaluator, report, daily, day, run.values, run.seed)
+            score = _score_launcher_output(evaluator, report, daily, day, run.values, run.seed; reused=true)
             isfinite(score) || error("Nonfinite score while reading saved result $daily")
             report["score"] = score
         end
@@ -589,6 +590,7 @@ function search_starting_point(path::AbstractString; check::Bool=false, wide::Bo
             "$(plan.validation_tasks) per validation horizon, with at most $workers active tasks")
     end
     println("Maximum $(plan.max_screen + plan.max_validation) simulations on the ", fit.execution.backend, " backend")
+    fit.evaluator.config.write_household_attack_rate && println("Household attack rate summaries enabled")
     if check
         if retry_missing
             _check_starting_repair(plan, previous_screen, previous_validation)

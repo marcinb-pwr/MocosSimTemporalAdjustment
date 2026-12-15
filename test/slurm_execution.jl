@@ -56,8 +56,9 @@ printf '90001_0\n'
         chmod(fake_sbatch, 0o755)
         chmod(fake_squeue, 0o755)
 
-        config = LauncherConfig(project_dir=project, base_config=seed_path,
-            output_dir=joinpath(directory, "slurm-runs"), timeout_seconds=120.)
+        fixture_cli = cp(joinpath(project, "advanced_cli.jl"), joinpath(project, "fixture_cli.jl"))
+        config = LauncherConfig(project_dir=project, base_config=seed_path, advanced_cli=fixture_cli,
+            output_dir=joinpath(directory, "slurm-runs"), timeout_seconds=120., write_household_attack_rate=true)
         policy = MTA.AdaptiveCheckpoints(mode="enforce", anchors=[2], window_days=1,
             limits=Dict("daily_detections" => MTA.CountLimit(relative=0.2, floor=1)))
         evaluator = LauncherEvaluator(config,
@@ -86,6 +87,8 @@ printf '90001_0\n'
         @test length(evaluation_reports) == 4
         @test all(JSON.parsefile(path)["status"] == "completed" for path in evaluation_reports)
         @test all(JSON.parsefile(path)["elapsed_seconds"] > 0 for path in evaluation_reports)
+        @test all(path -> JSON.parsefile(path)["household_attack_rate"] ==
+                  JSON.parsefile(joinpath(dirname(path), "household_attack_rate.json")), evaluation_reports)
 
         seed["fixture_failed_seed"] = 37
         MTA._write_json(seed_path, seed)

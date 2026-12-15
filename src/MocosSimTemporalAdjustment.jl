@@ -567,6 +567,7 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
     survivors
 end
 
+include("launcher_command.jl")
 include("launcher.jl")
 include("fit_config.jl")
 include("validation.jl")

@@ -602,6 +602,58 @@ An accepted checkpoint advances to the next horizon. A checkpoint marked
 for review can retry its last horizon. Each candidate simulation still
 starts at simulation day zero.
 
+## Household attack rate on WCSS
+
+Enable `write_household_attack_rate = true` in the profile's `[launcher]`
+table to collect the rate during the starting-point search or temporal fit.
+The starting-point search passes the setting to `fit_from_start.toml` when
+the fit profile has no explicit setting for it. The launcher computes the
+single-introduction estimate from the infection forest on the compute node.
+It uses the grid warmup's 14-day follow-up and saves counts and rates for
+each trajectory. Care units are reported separately. At day 730, eligibility
+is evaluated over the entire 730-day prefix.
+
+Use the WCSS Julia and depot exports from the severity experiment. Create
+separate checkouts so existing jobs can continue using their current sources.
+Copy the manifest from the launcher checkout that already runs on WCSS to
+keep the same simulator pin and Julia dependencies.
+
+```bash
+dec14_wcss="$HOME/1.7.0-school_class"
+dec14_source="$dec14_wcss/MocosSimTemporalAdjustment"
+dec14_launcher="$dec14_wcss/MocosSimLauncher"
+git -C "$dec14_launcher" fetch origin codex/extra-trajectory-outputs &&
+git -C "$dec14_launcher" worktree add --detach "$dec14_launcher-household" FETCH_HEAD &&
+cp "$dec14_launcher/Manifest.toml" "$dec14_launcher-household/Manifest.toml"
+
+git -C "$dec14_source" fetch origin codex/household-attack-rate &&
+GIT_LFS_SKIP_SMUDGE=1 git -C "$dec14_source" worktree add --detach "$dec14_source-household" FETCH_HEAD &&
+cd "$dec14_source-household"
+export MOCOSSIM_LAUNCHER_DIR="$dec14_launcher-household"
+export MOCOSSIM_INPUT_DIR="$dec14_source/experiments"
+
+"$DEC14_JULIA" --startup-file=no --project="$MOCOSSIM_LAUNCHER_DIR" -e '
+  using MocosSimLauncher
+  @assert hasmethod(MocosSimLauncher.launch, Tuple{Vector{String}}, (:extra_outputs,))
+'
+```
+
+In a copy of an existing `fit_from_start.toml`, update these keys inside
+the existing `[launcher]` table and retain its seed and input paths.
+Keep the copy beside the original if the profile uses relative paths.
+
+```toml
+project_dir = "${MOCOSSIM_LAUNCHER_DIR}"
+advanced_cli = "${MOCOSSIM_LAUNCHER_DIR}/advanced_cli.jl"
+write_household_attack_rate = true
+```
+
+Run the profile's usual preflight and Slurm command from the new checkout.
+For `--resume`, pass the existing accepted fit checkpoint. New evaluations
+write `household_attack_rate.json` beside `output_daily.jld2` and include it
+in `evaluation.json`. For example, `jq '.household_attack_rate' evaluation.json`
+shows the numerator, denominator and exclusions for each trajectory.
+
 ## Cumulative checkpoints and adaptive tolerance
 
 At each fit horizon, record the signed cumulative count error for cases and
