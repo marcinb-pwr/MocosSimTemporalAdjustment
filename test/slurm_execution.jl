@@ -23,6 +23,11 @@ if [ ! -e "$marker" ]; then
   printf '%s\n' 'slurm_load_jobs error: Socket timed out on send/recv operation' >&2
   exit 1
 fi
+empty_marker="$(dirname "$0")/queue-empty"
+if [ ! -e "$empty_marker" ]; then
+  touch "$empty_marker"
+  exit 0
+fi
 mapfile -t submit_args < "$(dirname "$0")/submitted-args"
 set -- "${submit_args[@]}"
 array=""
@@ -68,6 +73,7 @@ printf '90001_0\n'
         proposals = [Dict(:school => value) for value in (0.25, 0.5)]
         candidates = MTA._evaluate_candidates(evaluator, proposals, 2, [37, 38], execution)
         @test isfile(joinpath(directory, "queue-timeout"))
+        @test isfile(joinpath(directory, "queue-empty"))
         @test getfield.(candidates, :score) ≈ [0.0, 0.25]
         assessment = MTA._candidate_checkpoint(evaluator, first(candidates), [37, 38], 0.1)
         @test assessment.decision === :confirmed && assessment.replicate_seeds == [37, 38]

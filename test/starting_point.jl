@@ -82,6 +82,41 @@
         @test isempty(filter(endswith(".jld2"),
             readdir(joinpath(resumed.directory, "screen", "day_2", "reused", "1"))))
 
+        retry_source = joinpath(directory, "retry_source")
+        cp(result.directory, retry_source)
+        late = first(readdir(joinpath(retry_source, "validation", "day_2"); join=true))
+        late_report = JSON.parsefile(joinpath(late, "evaluation.json"))
+        late_report["status"] = "failed"
+        late_report["score"] = nothing
+        MTA._write_json(joinpath(late, "evaluation.json"), late_report)
+        MTA._write_json(joinpath(late, "worker_status.json"), Dict("status" => "completed", "exit_code" => 0))
+
+        unreported = first(readdir(joinpath(retry_source, "screen", "day_4"); join=true))
+        rm(joinpath(unreported, "evaluation.json"))
+        MTA._write_json(joinpath(unreported, "worker_status.json"), Dict("status" => "completed", "exit_code" => 0))
+        missing = first(readdir(joinpath(retry_source, "validation", "day_6"); join=true))
+        rm(joinpath(missing, "output_daily.jld2"))
+
+        mktemp() do _, io
+            redirect_stdout(io) do
+                search_starting_point(path; check=true, resume_from=retry_source, retry_missing=true)
+            end
+            seekstart(io)
+            diagnostics = read(io, String)
+            @test occursin("screen day=4 reused=4 recovered=1 retry=0", diagnostics)
+            @test occursin("validation day=2 reused=2 recovered=1 retry=0", diagnostics)
+            @test occursin("Will schedule 1 simulations", diagnostics)
+        end
+        retried = search_starting_point(path; resume_from=retry_source, retry_missing=true)
+        @test retried.status == "validated"
+        retried_report = JSON.parsefile(joinpath(retried.directory, "starting_point_result.json"))
+        @test retried_report["scheduled_simulations"] == 1
+        @test retried_report["reused_simulations"] == 17
+        @test retried_report["recovered_simulations"] == 2
+        @test JSON.parsefile(retried.seed_path) == selected
+        @test JSON.parsefile(joinpath(late, "evaluation.json"))["status"] == "failed"
+        @test !isfile(joinpath(unreported, "evaluation.json"))
+
         raw["starting_point"]["validation_repetitions"] = 2
         open(io -> TOML.print(io, raw), path, "w")
         @test_throws ArgumentError search_starting_point(path; check=true)

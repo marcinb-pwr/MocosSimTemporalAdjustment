@@ -377,6 +377,24 @@ The controller retries transient `squeue` socket timeouts while collecting
 worker reports. After five consecutive retries, a further timeout stops the
 controller and triggers array cancellation.
 
+For `insufficient_pairs`, add `--retry-missing` to `--resume`. This checks
+the saved output against the configuration and seed, re-scores completed
+workers whose status arrived late, and schedules the remaining
+candidate-seed combinations. The new run writes its own reports. Keep
+the original directory because it holds the reused simulation outputs.
+
+```bash
+julia --startup-file=no --project=. scripts/search_starting_point.jl \
+  experiments/dec14_start.toml --wide --resume runs/dec14-start/PREVIOUS_RUN \
+  --retry-missing --check
+```
+
+The check lists the screening work to retry. Once every screening result
+is available, it also lists the validation retries. Submit the same
+command without `--check` on Slurm. The retry keeps the comparison seeds
+and acceptance rules. Updating the shortlist after a screening retry can
+add validation tasks for newly shortlisted candidates.
+
 ## WCSS search for a severity adjustment from candidate 70
 
 `experiments/dec14_severity_start.toml` reconstructs candidate 70 from

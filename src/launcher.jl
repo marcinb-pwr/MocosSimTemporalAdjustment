@@ -775,6 +775,7 @@ function _evaluate_candidates_slurm(evaluator, proposals, horizon, seeds, execut
         execution.progress && println(stderr, "day=$horizon round=$round/$max_rounds slurm_jobid=$jobid")
         deadline = time() + slurm.wait_timeout_seconds
         queue_timeouts = 0
+        inactive_since = nothing
         while !all(seen)
             collect_ready!()
             all(seen) && break
@@ -792,16 +793,19 @@ function _evaluate_candidates_slurm(evaluator, proposals, horizon, seeds, execut
                 queue_timeouts += 1
                 queue_timeouts <= 5 ||
                     error("squeue timed out repeatedly for Slurm array $jobid")
-            elseif !active
-                collect_ready!()
-                if !all(seen)
-                    sleep(min(max(slurm.poll_interval_seconds, 1.0), 5.0))
-                    collect_ready!()
-                end
-                all(seen) || fail_pending!("Slurm array ended without a worker status artifact")
-                break
+                inactive_since = nothing
+            elseif active
+                queue_timeouts = 0
+                inactive_since = nothing
             else
                 queue_timeouts = 0
+                # The shared filesystem can expose the worker status after squeue drops the task.
+                inactive_since = something(inactive_since, time())
+                if time() - inactive_since >= 30.0
+                    collect_ready!()
+                    all(seen) || fail_pending!("Slurm array ended without a worker status artifact")
+                    break
+                end
             end
             sleep(slurm.poll_interval_seconds)
         end
