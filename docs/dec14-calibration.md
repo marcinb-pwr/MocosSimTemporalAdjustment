@@ -164,9 +164,10 @@ contacts. The launcher's `4c0149d` setup revision has the same source as
 `af4f6cc`, with a different default model entry in its manifest. The model
 pin in the setup selects the quarantine and tracing fixes. [Launcher revision](https://github.com/marcinb-pwr/MocosSimLauncher/tree/af4f6ccb020e9168825280d9583c947617f5d3d6) · [Model revisions](https://github.com/marcinb-pwr/MocosSim/compare/793ab542ca33705762f8d52481608a39749d1d5b...ad945c004763f544da4f80d7ea433625147c29d6)
 
-Run the model pin before instantiation on a clean launcher checkout. The
-upstream launcher manifest has a model commit ID in its tree field. The model
-pin resolves it to the correct tree, `9a763c3dc29dd0d6330cdbacb776837bcb4702a5`.
+The [current launcher setup](../README.md#set-up-the-bundled-saxony-profiles)
+includes those fixes, the extra trajectory output hook and age-specific
+hospitalization. Its manifest records the model commit and tree separately.
+Check the environment used for candidate simulations with
 
 ```bash
 git -C "$MOCOSSIM_LAUNCHER_DIR" rev-parse HEAD
@@ -174,6 +175,7 @@ julia --project="$MOCOSSIM_LAUNCHER_DIR" -e '
 using Pkg
 model = only(p for p in values(Pkg.dependencies()) if p.name == "MocosSim")
 @show model.git_revision model.tree_hash
+@assert model.git_revision == "ce086f61c621004caab0541fbfac9c60eaec69d6"
 '
 ```
 
@@ -638,6 +640,34 @@ An accepted checkpoint advances to the next horizon. A checkpoint marked
 for review can retry its last horizon. Each candidate simulation still
 starts at simulation day zero.
 
+## Hospitalization by age
+
+The [launcher configuration](https://github.com/marcinb-pwr/MocosSimLauncher/blob/67eac68c741e1e9bb92c2ca873a816581e8ca2eb/README.md#hospitalization-by-age)
+accepts `initial_conditions.hospitalization_multiplier_by_age` in the base
+JSON. An omitted group retains the global multiplier. Each named factor
+multiplies the age- and sex-specific probability of hospitalization after
+global scaling. Keep other initial conditions, including immunization, intact.
+Use fresh output and checkpoint directories when changing these factors.
+
+For a sensitivity test on candidate 46 with both global multipliers at 1.0,
+apply the following change to a copy of the balanced control. The original
+school calendar and transmission parameters stay in place.
+
+```bash
+jq '.initial_conditions.hospitalization_multiplier_by_age = {
+  "00_14": 0.64, "15_34": 0.64, "35_59": 0.64, "60_79": 1.0, "80_plus": 1.0
+}' control.json > under60.json
+```
+
+In a copy of `experiments/dec14.toml`, set `launcher.base_config` to the new
+JSON and keep the original input directory for relative population paths.
+Use the Dec14 bounds for candidate 46. Its tracing modulation drops below
+the 0.05 minimum of `saxony_temporal_fast.toml`. The optimizer can vary
+individual factors through dotted paths such as
+`initial_conditions.hospitalization_multiplier_by_age.35_59` once the keys
+exist. Check cumulative deaths and admissions together. Age groups 0–4 and
+5–14 share a factor and remain separate in the daily outputs.
+
 ## Household attack rate on WCSS
 
 The bundled Dec14 profiles set `write_household_attack_rate = true` in
@@ -650,28 +680,36 @@ is evaluated over the entire 730-day prefix.
 
 Use the WCSS Julia and depot exports from the severity experiment. Create
 separate checkouts so existing jobs can continue using their current sources.
-Fetch the launcher hook directly from the [upstream pull request](https://github.com/marcinb-pwr/MocosSimLauncher/pull/4).
-Copy the manifest and daily output writer into the new worktree to carry
-over the working WCSS dependencies and local output settings. Both files
-have the same upstream versions in the launcher PR and its base.
+The pinned launcher includes the [extra output hook](https://github.com/marcinb-pwr/MocosSimLauncher/pull/4).
+Keep the new worktree's manifest. Copying an older manifest can replace
+the model with a revision that lacks age-specific hospitalization.
+The commands preserve the original checkout and carry its daily output writer
+into the new worktree on first setup.
 
 ```bash
 dec14_wcss="$HOME/1.7.0-school_class"
 dec14_source="$dec14_wcss/MocosSimTemporalAdjustment"
 dec14_launcher="$dec14_wcss/MocosSimLauncher"
-if [ ! -e "$dec14_launcher-household/.git" ]; then
-  git -C "$dec14_launcher" fetch https://github.com/marcinb-pwr/MocosSimLauncher.git refs/pull/4/head &&
-  git -C "$dec14_launcher" worktree add --detach "$dec14_launcher-household" FETCH_HEAD &&
-  cp "$dec14_launcher/Manifest.toml" "$dec14_launcher-household/Manifest.toml" &&
-  cp "$dec14_launcher/src/outputs/daily_trajectories.jl" "$dec14_launcher-household/src/outputs/daily_trajectories.jl"
-fi
-export MOCOSSIM_LAUNCHER_DIR="$dec14_launcher-household"
+export MOCOSSIM_LAUNCHER_DIR="$dec14_launcher-age-67eac68"
 export MOCOSSIM_INPUT_DIR="$dec14_source/experiments"
 
+( set -e
+revision=67eac68c741e1e9bb92c2ca873a816581e8ca2eb
+if [ ! -e "$MOCOSSIM_LAUNCHER_DIR/.git" ]; then
+  git -C "$dec14_launcher" fetch origin refs/heads/codex/hospitalization-by-age
+  git -C "$dec14_launcher" worktree add --detach "$MOCOSSIM_LAUNCHER_DIR" "$revision"
+  cp "$dec14_launcher/src/outputs/daily_trajectories.jl" "$MOCOSSIM_LAUNCHER_DIR/src/outputs/daily_trajectories.jl"
+fi
+test "$(git -C "$MOCOSSIM_LAUNCHER_DIR" rev-parse HEAD)" = "$revision"
 "$DEC14_JULIA" --startup-file=no --project="$MOCOSSIM_LAUNCHER_DIR" -e '
+  using Pkg
+  Pkg.instantiate()
   using MocosSimLauncher
+  model = only(p for p in values(Pkg.dependencies()) if p.name == "MocosSim")
+  @assert model.git_revision == "ce086f61c621004caab0541fbfac9c60eaec69d6"
   @assert hasmethod(MocosSimLauncher.launch, Tuple{Vector{String}}, (:extra_outputs,))
 '
+)
 ```
 
 In a copy of an existing `fit_from_start.toml`, update these keys inside
@@ -685,7 +723,7 @@ write_household_attack_rate = true
 ```
 
 Run the profile's usual preflight and Slurm command from the new checkout.
-For `--resume`, pass the existing accepted fit checkpoint. New evaluations
+Only use `--resume` for an unchanged experiment. New evaluations
 write `household_attack_rate.json` beside `output_daily.jld2` and include it
 in `evaluation.json`. For example, `jq '.household_attack_rate' evaluation.json`
 shows the numerator, denominator and exclusions for each trajectory.

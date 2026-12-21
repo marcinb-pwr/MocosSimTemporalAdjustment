@@ -3,8 +3,9 @@
 Fit MocosSim parameters to progressively longer day prefixes, keeping several
 plausible candidates at each step. Uses a bounded candidate queue and invokes
 MocosSimLauncher in separate Julia processes. Tested with Julia **1.7.0** and
-launcher branch **`mbodych/class_and_school`**, revision
-`4c0149d0f3a5037acd51a4c9f08e510e4414e920`.
+launcher branch **`codex/hospitalization-by-age`**, revision
+[`67eac68`](https://github.com/marcinb-pwr/MocosSimLauncher/commit/67eac68c741e1e9bb92c2ca873a816581e8ca2eb).
+Its manifest pins [MocosSim 0.4.2](https://github.com/marcinb-pwr/MocosSim/commit/ce086f61c621004caab0541fbfac9c60eaec69d6).
 
 ## Run a small test locally first
 
@@ -12,7 +13,8 @@ Use a Julia 1.7.0 executable for every command below (`julia --version`).
 These commands assume sibling repository directories, starting in their parent:
 
 ```sh
-git clone --branch mbodych/class_and_school https://github.com/marcinb-pwr/MocosSimLauncher.git
+git clone --branch codex/hospitalization-by-age https://github.com/marcinb-pwr/MocosSimLauncher.git
+git -C MocosSimLauncher switch --detach 67eac68c741e1e9bb92c2ca873a816581e8ca2eb
 # MocosSimTemporalAdjustment should contain this integration's changes.
 julia --project=MocosSimLauncher -e 'using Pkg; Pkg.instantiate()'
 julia --project=MocosSimTemporalAdjustment -e 'using Pkg; Pkg.instantiate(); Pkg.test()'
@@ -56,13 +58,11 @@ dedicated launcher checkout so the model pin applies to its own Julia project.
 ```sh
 git lfs install --local
 git lfs pull --include='experiments/*.jld2' --exclude=''
-git clone --branch mbodych/class_and_school --no-checkout \
+git clone --branch codex/hospitalization-by-age --no-checkout \
   https://github.com/marcinb-pwr/MocosSimLauncher.git ../MocosSimLauncher-saxony
-git -C ../MocosSimLauncher-saxony switch --detach 4c0149d0f3a5037acd51a4c9f08e510e4414e920
+git -C ../MocosSimLauncher-saxony switch --detach 67eac68c741e1e9bb92c2ca873a816581e8ca2eb
 julia --project=../MocosSimLauncher-saxony -e '
 using Pkg
-Pkg.add(PackageSpec(url="https://github.com/marcinb-pwr/MocosSim",
-    rev="ad945c004763f544da4f80d7ea433625147c29d6"); preserve=Pkg.PRESERVE_ALL)
 Pkg.instantiate()
 using MocosSimLauncher
 '
@@ -78,6 +78,9 @@ The seed JSON resolves its three JLD2 inputs relative to `experiments/`. The
 profiles use the bundled `daily_age_total_detections.csv` and
 `daily_age_total_deaths.csv`. The pinned MocosSim revision includes the
 [quarantine and tracing fixes](docs/saxony-reinfection-fix.md).
+The launcher supports [optional hospitalization multipliers by age](docs/dec14-calibration.md#hospitalization-by-age)
+and household attack rate reports. Keep its checked-in manifest when moving
+the fit to a new launcher checkout.
 
 ## Fit your own data
 
