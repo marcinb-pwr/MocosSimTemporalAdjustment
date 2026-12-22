@@ -164,9 +164,10 @@ contacts. The launcher's `4c0149d` setup revision has the same source as
 `af4f6cc`, with a different default model entry in its manifest. The model
 pin in the setup selects the quarantine and tracing fixes. [Launcher revision](https://github.com/marcinb-pwr/MocosSimLauncher/tree/af4f6ccb020e9168825280d9583c947617f5d3d6) · [Model revisions](https://github.com/marcinb-pwr/MocosSim/compare/793ab542ca33705762f8d52481608a39749d1d5b...ad945c004763f544da4f80d7ea433625147c29d6)
 
-Run the model pin before instantiation on a clean launcher checkout. The
-upstream launcher manifest has a model commit ID in its tree field. The model
-pin resolves it to the correct tree, `9a763c3dc29dd0d6330cdbacb776837bcb4702a5`.
+The [current launcher setup](../README.md#set-up-the-bundled-saxony-profiles)
+includes those fixes, the extra trajectory output hook and age-specific
+hospitalization. Its manifest records the model commit and tree separately.
+Check the environment used for candidate simulations with
 
 ```bash
 git -C "$MOCOSSIM_LAUNCHER_DIR" rev-parse HEAD
@@ -174,6 +175,7 @@ julia --project="$MOCOSSIM_LAUNCHER_DIR" -e '
 using Pkg
 model = only(p for p in values(Pkg.dependencies()) if p.name == "MocosSim")
 @show model.git_revision model.tree_hash
+@assert model.git_revision == "ce086f61c621004caab0541fbfac9c60eaec69d6"
 '
 ```
 
@@ -309,13 +311,20 @@ schedule, severity settings and temporal modulation vectors from `dec14.json`.
 | Check the control and finalists at day 360 on all three seeds | Up to 4 × 3 seeds = 12 | Up to 10 × 3 seeds = 30 |
 | Total | Up to 88 | Up to 450 |
 
-Each horizon is a separate launcher run. The screen ranks candidates on
-their paired losses relative to the control at both horizons and prefers
-candidates within the relative count and score margins. For days 60 and 298,
-validation reuses the two screening reports and adds the third seed. It
-uses the same parameter values and data score as the screen. At day 360
-it runs all three seeds and scores days 333–360, with the seven-day
-smoother using days from 327 onward.
+Each horizon is a separate launcher run. The Dec14 starting-point profiles
+set `starting_point.objective = "cumulative_counts"`. For each target, the
+loss is the absolute difference between the simulated and observed totals
+from day 1 through the horizon, divided by the observed total with a floor
+of one. The overall loss is the weighted mean of those relative errors.
+The paired score differences in `screen_result.json` and
+`starting_point_result.json` use this objective. Daily trajectory scores
+in individual evaluation reports are available for inspection.
+
+The screen prefers candidates within the cumulative count and score
+margins. At days 60 and 298 validation reuses the screening reports and
+adds a third seed. At day 360 it runs all three seeds and scores the totals
+from day 1 through day 360. The later temporal fit uses its own daily and
+recent-window scoring settings.
 
 The validated starting point must reduce the paired median day-298 loss by
 at least 0.02 and improve it on at least two of the three seeds, including
@@ -323,13 +332,13 @@ the third seed. Each validation horizon requires at least two successful
 pairs, including the third seed. The median loss
 increase at each horizon may be at most 0.03. For detections and deaths
 separately, validation compares the absolute signed count bias on each
-paired seed. The median added count error in each window may be at most
-5% of its observed total or the configured count floor, whichever is
-larger. The windows are cumulative and recent at days 60 and 298 and recent
-at day 360. Dark figure estimates remain available in the simulation
-reports as a diagnostic.
+paired seed. The median added cumulative count error at each horizon may
+be at most 5% of its observed total or the configured count floor,
+whichever is larger. Dark figure estimates remain available in the
+simulation reports as a diagnostic.
 
 With the [bundled Saxony setup](../README.md#set-up-the-bundled-saxony-profiles)
+and the [household attack rate launcher](#household-attack-rate-on-wcss)
 in place, preflight from the optimizer repository root and submit the
 controller. Omit `--wide` for the pilot. Add any cluster account and
 partition options to both the controller command and
@@ -357,6 +366,368 @@ report retains the original control. A result of `insufficient_pairs`
 signals failed or missing evaluations and exits the controller with
 status 1.
 
+After an interruption, pass the previous run directory to `--resume`.
+Use the same profile, mode, launcher and simulator inputs. The check lists
+which screening horizons have complete batches of matching records and how
+many new simulations may be needed.
+
+```bash
+julia --startup-file=no --project=. scripts/search_starting_point.jl \
+  experiments/dec14_start.toml --wide --resume runs/dec14-start/PREVIOUS_RUN --check
+```
+
+Add the same `--resume` argument to the controller's Slurm command. It
+reschedules incomplete batches in a new run directory. For complete
+batches with some successful evaluations, it re-scores their saved daily
+outputs and retains recorded failures. Reused reports reference the original
+outputs. Keep the previous run directory for subsequent resumptions.
+
+The controller retries transient `squeue` socket timeouts while collecting
+worker reports. After five consecutive retries, a further timeout stops the
+controller and triggers array cancellation.
+
+For `insufficient_pairs`, add `--retry-missing` to `--resume`. This checks
+the saved output against the configuration and seed, re-scores completed
+workers whose status arrived late, and schedules the remaining
+candidate-seed combinations. The new run writes its own reports. Keep
+the original directory because it holds the reused simulation outputs.
+
+```bash
+julia --startup-file=no --project=. scripts/search_starting_point.jl \
+  experiments/dec14_start.toml --wide --resume runs/dec14-start/PREVIOUS_RUN \
+  --retry-missing --check
+```
+
+The check lists the screening work to retry. Once every screening result
+is available, it also lists the validation retries. Submit the same
+command without `--check` on Slurm. The retry keeps the comparison seeds
+and acceptance rules. Updating the shortlist after a screening retry can
+add validation tasks for newly shortlisted candidates.
+
+## WCSS search for a severity adjustment from candidate 70
+
+`experiments/dec14_severity_start.toml` reconstructs candidate 70 from
+`dec14.json` and uses it as the paired control. The school calendar, import
+schedule, initial temporal vectors and hospitalization multiplier come
+from the baseline. The search varies age coupling, household and class
+transmission, mild detection, and tracing. It retains the previous bounds
+for those parameters with a lower class bound of 0.08 to explore below
+candidate 70's value of 0.151.
+
+The wide search makes 48 draws of those five settings. Each draw is
+evaluated with `death_multiplier = 1.0` and at a sampled multiplier in
+[0.40, 1.20], using the same two screening seeds in both cases. Three
+additional trials change the multiplier alone at candidate 70's settings.
+With the control this makes 100 configurations. The pilot has eight
+matched draws and the same three severity-only trials, for 20 configurations.
+
+Screening uses days 120 and 298. Validation reserves places for both fixed
+and varied multipliers, adds a fresh seed at both screening horizons, and
+checks cumulative totals through day 360 on all three seeds. The wide
+search schedules up to 450 simulations, with up to 100 active array tasks.
+The pilot schedules up to 105, with up to six active tasks. The outputs
+contain daily counts and logs.
+
+The score includes total detections and deaths and four age series.
+Detections at ages 5–14 and 35–59 and deaths at ages 35–59 and 80+
+each get weight 0.25, with weight 1.0 for each total. Validation compares
+signed count errors for each target, using the 5% relative allowance
+and the configured count floors. Lowering
+middle-age mortality while adding a large deficit in deaths at 80+ fails
+the age-specific count check.
+
+Use a separate checkout on WCSS and point it to the existing Saxony data
+with `MOCOSSIM_INPUT_DIR`. The two projects use the same Julia 1.7.0
+depot already configured for the original run.
+
+```bash
+source_repo="$HOME/1.7.0-school_class/MocosSimTemporalAdjustment"
+severity_checkout="$HOME/1.7.0-school_class/MocosSimTemporalAdjustment-severity"
+git -C "$source_repo" fetch origin codex/dec14-severity-start
+GIT_LFS_SKIP_SMUDGE=1 git -C "$source_repo" worktree add --detach "$severity_checkout" FETCH_HEAD
+cd "$severity_checkout"
+
+export DEC14_JULIA="$HOME/1.7.0-school_class/julia-1.7.0/bin/julia"
+export JULIA_DEPOT_PATH="$HOME/.julia-1.7.0:"
+export JULIA_LOAD_PATH="@:@stdlib"
+export MOCOSSIM_LAUNCHER_DIR="$HOME/1.7.0-school_class/MocosSimLauncher"
+export MOCOSSIM_INPUT_DIR="$source_repo/experiments"
+
+"$DEC14_JULIA" --startup-file=no --project=. scripts/search_starting_point.jl \
+  experiments/dec14_severity_start.toml --wide --check
+
+sbatch --export=ALL --job-name=dec14-severity --cpus-per-task=1 --mem=4G --time=1-00:00:00 \
+  --output=dec14-severity-%j.log \
+  --wrap='exec "$DEC14_JULIA" --startup-file=no --project=. scripts/search_starting_point.jl experiments/dec14_severity_start.toml --wide'
+```
+
+`Starting point reports in ...` in the controller log gives the directory
+under `runs/dec14-severity-start/`. In `screen_result.json`, each entry in
+`matched_pairs` compares the two multipliers with the other five parameters
+and seeds held fixed. A negative `median_delta` favors the varied value.
+In `starting_point_result.json`, `best_fixed_index` and
+`best_varied_index` identify the best passing candidate in each group.
+Compare their `values` with `control_values` to see which contact,
+detection and tracing settings moved. A passing candidate at 1.0 takes
+precedence for the fit handoff. If only a varied candidate passes, the
+handoff uses its value. If none pass, the report retains candidate 70.
+
+The generated `fit_from_start.toml` scores the same six targets through
+day 730. It carries the validated scalar settings into the temporal fit,
+uses three seeds and at most 32 concurrent Slurm workers, and retains the
+adaptive count checks for the all-age totals from `dec14.toml`.
+
+## Paired school and class contact search
+
+`experiments/dec14_school_start.toml` uses the saved candidate 70
+`starting_config.json` as its control. The experiment inherits the school
+calendar, death multiplier of 1.0, import schedule and temporal settings.
+`transmission_probabilities.class` controls the route through classmates.
+`transmission_probabilities.school` controls the route through the whole
+school membership, which can include classmates.
+
+The pilot evaluates eight sets of class, household and mild detection
+settings twice, at the control school coefficient and at a sampled
+coefficient. The control and three additional trials form a two-by-two
+comparison of school and class coefficients. The school range is 0.05
+to 0.30 and the class range is 0.05 to 0.36. Household transmission and
+mild detection vary within 0.18–0.27 and 0.105–0.20, respectively.
+
+The screen uses cumulative totals through days 120, 240 and 298. Day 240
+covers the spring wave. Validation adds a fresh seed and checks totals
+through day 360. The profile uses
+the same six outcomes and count allowances as the severity experiment.
+It reports the two school coefficient groups separately and promotes the
+best passing candidate by its paired day-298 loss improvement. The pilot
+uses 20 configurations and up to 150 simulations. The optional wide
+search uses 60 configurations and up to 420 simulations.
+
+Use the WCSS environment from the severity experiment and point the
+profile to the original validated candidate 70.
+
+```bash
+export MOCOSSIM_STARTING_CONFIG=/path/to/original_start_wide_run/starting_config.json
+
+"$DEC14_JULIA" --startup-file=no --project=. scripts/search_starting_point.jl \
+  experiments/dec14_school_start.toml --check
+
+sbatch --export=ALL --job-name=dec14-school --cpus-per-task=1 --mem=4G --time=1-00:00:00 \
+  --output=dec14-school-%j.log \
+  --wrap='exec "$DEC14_JULIA" --startup-file=no --project=. scripts/search_starting_point.jl experiments/dec14_school_start.toml'
+```
+
+In `runs/dec14-school-start/`, use `matched_pairs` in
+`screen_result.json` to compare school coefficients at the same class,
+household and mild detection settings. The evidence includes the
+corresponding count errors for detections at ages 5–14 and 35–59.
+
+### Re-score an existing school run on cumulative totals
+
+Use the WCSS exports and simulation inputs from the original school run,
+with `MOCOSSIM_LAUNCHER_DIR` set to the checkout described in
+[Household attack rate on WCSS](#household-attack-rate-on-wcss).
+The checkout below keeps those inputs and the original reports available
+for `--resume`. `--retry-missing` reuses matching daily outputs and schedules
+simulations for missing or unusable outputs and newly shortlisted cases
+that lack validation data. Each new simulation records the household
+diagnostic. Older evaluations without it report `null` when reused.
+
+```bash
+dec14_source="$HOME/1.7.0-school_class/MocosSimTemporalAdjustment"
+dec14_cumulative="${dec14_source}-cumulative"
+git -C "$dec14_source" fetch origin codex/dec14-cumulative-start &&
+GIT_LFS_SKIP_SMUDGE=1 git -C "$dec14_source" worktree add --detach "$dec14_cumulative" FETCH_HEAD &&
+cd "$dec14_cumulative"
+
+export MOCOSSIM_STARTING_CONFIG="$dec14_source/runs/dec14-start/start_wide_ymcMJt/starting_config.json"
+export DEC14_SCHOOL_RUN="$HOME/1.7.0-school_class/MocosSimTemporalAdjustment-severity/runs/dec14-school-start/start_MhCnK7"
+
+"$DEC14_JULIA" --startup-file=no --project=. scripts/search_starting_point.jl \
+  experiments/dec14_school_start.toml --resume "$DEC14_SCHOOL_RUN" --retry-missing --check &&
+sbatch --export=ALL --job-name=dec14-school-cumulative --cpus-per-task=1 --mem=4G --time=1-00:00:00 \
+  --output=dec14-school-cumulative-%j.log \
+  --wrap='exec "$DEC14_JULIA" --startup-file=no --project=. scripts/search_starting_point.jl experiments/dec14_school_start.toml --resume "$DEC14_SCHOOL_RUN" --retry-missing'
+```
+
+## Compare death multipliers 1.0, 1.2 and 1.5
+
+`experiments/dec14_death_multiplier_levels.toml` uses the saved candidate
+70 and five specified contact and detection settings. These include the
+reduced school and class rates and candidates 62 and 63 from the severity
+search. Each of the six settings runs all three exact multipliers with
+shared seeds. The saved candidate supplies the school calendar and the
+initial temporal settings. In MocosSim, the multiplier applies to the
+critical branch of clinical progression. The simulated death totals also
+depend on the timing and age distribution of infections.
+
+Screening uses days 120, 240 and 298 with two seeds. All complete
+configurations add a fresh seed at those horizons and use all three on
+day 360. There are 18 configurations and up to 216 simulations with 32
+concurrent Slurm tasks. The same six outcome series and validation
+margins as in the severity search apply. The best passing configuration
+at any multiplier can supply the 730-day fit.
+
+Use the WCSS exports from the severity search and create a worktree for
+this run. Point it to the saved candidate 70.
+
+```bash
+dec14_source="$HOME/1.7.0-school_class/MocosSimTemporalAdjustment"
+dec14_levels="${dec14_source}-death-levels"
+git -C "$dec14_source" fetch origin codex/dec14-death-multiplier-levels &&
+GIT_LFS_SKIP_SMUDGE=1 git -C "$dec14_source" worktree add --detach "$dec14_levels" FETCH_HEAD &&
+cd "$dec14_levels"
+export MOCOSSIM_STARTING_CONFIG="$dec14_source/runs/dec14-start/start_wide_ymcMJt/starting_config.json"
+
+"$DEC14_JULIA" --startup-file=no --project=. scripts/search_starting_point.jl \
+  experiments/dec14_death_multiplier_levels.toml --check &&
+sbatch --export=ALL --job-name=dec14-death-levels --cpus-per-task=1 --mem=4G --time=1-00:00:00 \
+  --output=dec14-death-levels-%j.log \
+  --wrap='exec "$DEC14_JULIA" --startup-file=no --project=. scripts/search_starting_point.jl experiments/dec14_death_multiplier_levels.toml'
+```
+
+The reports are under `runs/dec14-death-multiplier-levels/`. In both result
+files, `matched_pairs` compares each higher multiplier with 1.0 at the
+same settings. Use the indices to find the signed count errors in
+`candidates`, particularly deaths at ages 35–59 and 80+, and detections
+through day 298. A negative `median_delta` favors the higher multiplier.
+
+For an exact-value comparison in another profile, `paired_values` must
+include the control value. Each trial table describes the remaining
+settings once. The control and each trial use every value in the list.
+`search.random_starts + 1` is the total configuration budget including
+the control, so divide it by the number of values to get the number of
+settings. Additional settings within that budget are sampled. Set
+`search.survivors` to `search.random_starts` to validate all complete
+configurations.
+
+## Faster temporal fitting on WCSS
+
+The fit keeps day 298 as a cumulative anchor and proceeds to day 312.
+Days 298 and 300 both fit the interval ending at 300 and, with one
+previous interval open for refitting, the interval ending at 270.
+The first horizon that uses the next interval is day 312.
+
+The fitted profile uses eight random starts and one trial per survivor.
+Once six survivors are available, the Bayesian budget per later round is
+14 candidates. With three seeds that is up to 42 simulations per round,
+compared with up to 84 using 16 random starts and three trials per
+survivor. The WCSS profile uses Bayesian batches of eight candidates
+and allows up to three rounds when the adaptive checks call for another
+attempt.
+
+To carry an existing fit into the smaller search, use a saved checkpoint
+with the profile that produced it. The preparation script creates a
+separate profile and output directory, preserves the completed horizon
+prefix, and removes day 300 only while it is a future horizon that
+fits the same temporal intervals as day 298. It preserves the
+checkpoint flags and the original scoring inputs for the warm start.
+Use the WCSS checkout and environment from the preceding section.
+
+```bash
+existing_run=/path/to/the/existing/start_wide_run
+DEC14_WARM_CHECKPOINT=$(find "$existing_run/fit/checkpoints" -maxdepth 1 -name 'stage_*.jls' -type f | sort | tail -n 1)
+DEC14_WARM_PROFILE=$("$DEC14_JULIA" --startup-file=no --project=. scripts/prepare_dec14_fast_fit.jl \
+  "$existing_run/fit_from_start.toml" "$DEC14_WARM_CHECKPOINT")
+export DEC14_WARM_PROFILE DEC14_WARM_CHECKPOINT
+
+sbatch --export=ALL --job-name=dec14-fast-fit --cpus-per-task=1 --mem=4G --time=1-00:00:00 \
+  --output=dec14-fast-fit-%j.log \
+  --wrap='exec "$DEC14_JULIA" --startup-file=no --project=. scripts/fit_launcher.jl "$DEC14_WARM_PROFILE" --warm-start "$DEC14_WARM_CHECKPOINT"'
+```
+
+Submit the continuation after the original controller leaves the queue.
+An accepted checkpoint advances to the next horizon. A checkpoint marked
+for review can retry its last horizon. Each candidate simulation still
+starts at simulation day zero.
+
+## Hospitalization by age
+
+The [launcher configuration](https://github.com/marcinb-pwr/MocosSimLauncher/blob/67eac68c741e1e9bb92c2ca873a816581e8ca2eb/README.md#hospitalization-by-age)
+accepts `initial_conditions.hospitalization_multiplier_by_age` in the base
+JSON. An omitted group retains the global multiplier. Each named factor
+multiplies the age- and sex-specific probability of hospitalization after
+global scaling. Keep other initial conditions, including immunization, intact.
+Use fresh output and checkpoint directories when changing these factors.
+
+For a sensitivity test on candidate 46 with both global multipliers at 1.0,
+apply the following change to a copy of the balanced control. The original
+school calendar and transmission parameters stay in place.
+
+```bash
+jq '.initial_conditions.hospitalization_multiplier_by_age = {
+  "00_14": 0.64, "15_34": 0.64, "35_59": 0.64, "60_79": 1.0, "80_plus": 1.0
+}' control.json > under60.json
+```
+
+In a copy of `experiments/dec14.toml`, set `launcher.base_config` to the new
+JSON and keep the original input directory for relative population paths.
+Use the Dec14 bounds for candidate 46. Its tracing modulation drops below
+the 0.05 minimum of `saxony_temporal_fast.toml`. The optimizer can vary
+individual factors through dotted paths such as
+`initial_conditions.hospitalization_multiplier_by_age.35_59` once the keys
+exist. Check cumulative deaths and admissions together. Age groups 0–4 and
+5–14 share a factor and remain separate in the daily outputs.
+
+## Household attack rate on WCSS
+
+The bundled Dec14 profiles set `write_household_attack_rate = true` in
+`[launcher]`, including the template used for `fit_from_start.toml`.
+The launcher computes the
+single-introduction estimate from the infection forest on the compute node.
+It uses the grid warmup's 14-day follow-up and saves counts and rates for
+each trajectory. Care units are reported separately. At day 730, eligibility
+is evaluated over the entire 730-day prefix.
+
+Use the WCSS Julia and depot exports from the severity experiment. Create
+separate checkouts so existing jobs can continue using their current sources.
+The pinned launcher includes the [extra output hook](https://github.com/marcinb-pwr/MocosSimLauncher/pull/4).
+Keep the new worktree's manifest. Copying an older manifest can replace
+the model with a revision that lacks age-specific hospitalization.
+The commands preserve the original checkout and carry its daily output writer
+into the new worktree on first setup.
+
+```bash
+dec14_wcss="$HOME/1.7.0-school_class"
+dec14_source="$dec14_wcss/MocosSimTemporalAdjustment"
+dec14_launcher="$dec14_wcss/MocosSimLauncher"
+export MOCOSSIM_LAUNCHER_DIR="$dec14_launcher-age-67eac68"
+export MOCOSSIM_INPUT_DIR="$dec14_source/experiments"
+
+( set -e
+revision=67eac68c741e1e9bb92c2ca873a816581e8ca2eb
+if [ ! -e "$MOCOSSIM_LAUNCHER_DIR/.git" ]; then
+  git -C "$dec14_launcher" fetch origin refs/heads/codex/hospitalization-by-age
+  git -C "$dec14_launcher" worktree add --detach "$MOCOSSIM_LAUNCHER_DIR" "$revision"
+  cp "$dec14_launcher/src/outputs/daily_trajectories.jl" "$MOCOSSIM_LAUNCHER_DIR/src/outputs/daily_trajectories.jl"
+fi
+test "$(git -C "$MOCOSSIM_LAUNCHER_DIR" rev-parse HEAD)" = "$revision"
+"$DEC14_JULIA" --startup-file=no --project="$MOCOSSIM_LAUNCHER_DIR" -e '
+  using Pkg
+  Pkg.instantiate()
+  using MocosSimLauncher
+  model = only(p for p in values(Pkg.dependencies()) if p.name == "MocosSim")
+  @assert model.git_revision == "ce086f61c621004caab0541fbfac9c60eaec69d6"
+  @assert hasmethod(MocosSimLauncher.launch, Tuple{Vector{String}}, (:extra_outputs,))
+'
+)
+```
+
+In a copy of an existing `fit_from_start.toml`, update these keys inside
+the existing `[launcher]` table and retain its seed and input paths.
+Keep the copy beside the original if the profile uses relative paths.
+
+```toml
+project_dir = "${MOCOSSIM_LAUNCHER_DIR}"
+advanced_cli = "${MOCOSSIM_LAUNCHER_DIR}/advanced_cli.jl"
+write_household_attack_rate = true
+```
+
+Run the profile's usual preflight and Slurm command from the new checkout.
+Only use `--resume` for an unchanged experiment. New evaluations
+write `household_attack_rate.json` beside `output_daily.jld2` and include it
+in `evaluation.json`. For example, `jq '.household_attack_rate' evaluation.json`
+shows the numerator, denominator and exclusions for each trajectory.
+
 ## Cumulative checkpoints and adaptive tolerance
 
 At each fit horizon, record the signed cumulative count error for cases and
@@ -382,7 +753,7 @@ candidates by the size of their normalized phase errors. Recheck earlier
 accepted anchor limits whenever a candidate refits those periods.
 [Dec3 checkpoints](https://github.com/marcinb-pwr/dec3/tree/8323f1bfa9852e0ed8eedf0331047dd75cd2fe6a/checkpoints)
 
-The two-year profile retains the early horizons through day 300, then
+The two-year profile retains the early horizons through day 298, then
 fits at roughly 14-day intervals through day 730. Cumulative anchors
 at 120, 150, 210, 240 and 298 cover the first two waves and the low
 period where Dec3 stalled. Later anchors at 396, 480, 508, 606, 634, 704

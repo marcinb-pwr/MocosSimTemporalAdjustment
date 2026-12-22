@@ -11,7 +11,13 @@ struct LauncherConfig
     timeout_seconds::Float64
     compiled_modules::Bool
     write_summary::Bool
+    write_household_attack_rate::Bool
 end
+
+LauncherConfig(project_dir, base_config, julia_bin, advanced_cli, output_dir, input_base_dir,
+               threads, num_trajectories, timeout_seconds, compiled_modules, write_summary) =
+    LauncherConfig(project_dir, base_config, julia_bin, advanced_cli, output_dir, input_base_dir,
+                   threads, num_trajectories, timeout_seconds, compiled_modules, write_summary, false)
 
 function LauncherConfig(; project_dir::AbstractString, base_config::AbstractString,
                         julia_bin::AbstractString=joinpath(Sys.BINDIR, Base.julia_exename()),
@@ -20,7 +26,7 @@ function LauncherConfig(; project_dir::AbstractString, base_config::AbstractStri
                         input_base_dir::AbstractString=dirname(abspath(base_config)),
                         threads::Int=1, num_trajectories::Int=1,
                         timeout_seconds::Real=3600, compiled_modules::Bool=true,
-                        write_summary::Bool=false)
+                        write_summary::Bool=false, write_household_attack_rate::Bool=false)
     executable = isabspath(julia_bin) ? String(julia_bin) : Sys.which(julia_bin)
     executable === nothing && throw(ArgumentError("Julia executable not found: $julia_bin"))
     for (name, path) in (("project_dir", project_dir), ("base_config", base_config),
@@ -34,7 +40,8 @@ function LauncherConfig(; project_dir::AbstractString, base_config::AbstractStri
     isfinite(timeout_seconds) && timeout_seconds > 0 || throw(ArgumentError("timeout_seconds must be finite and positive"))
     LauncherConfig(abspath(project_dir), abspath(base_config), abspath(executable),
                    abspath(advanced_cli), abspath(output_dir), abspath(input_base_dir),
-                   threads, num_trajectories, Float64(timeout_seconds), compiled_modules, write_summary)
+                   threads, num_trajectories, Float64(timeout_seconds), compiled_modules,
+                   write_summary, write_household_attack_rate)
 end
 
 """Observed daily counts for one launcher output metric; missing days keep their indices."""
@@ -484,15 +491,6 @@ function _evaluation_failure_hint(evaluator::LauncherEvaluator, horizon)
     "\nLauncher output directory: $root"
 end
 
-function _launcher_command(config, config_path, daily_path, summary_path)
-    args = [config.julia_bin, "--startup-file=no", "--project=$(config.project_dir)",
-            "--threads=$(config.threads)"]
-    !config.compiled_modules && push!(args, "--compiled-modules=no")
-    append!(args, [config.advanced_cli, config_path, "--output-daily", daily_path])
-    config.write_summary && append!(args, ["--output-summary", summary_path])
-    Cmd(Cmd(args); dir=config.project_dir)
-end
-
 function _run_launcher(read_output, evaluator::LauncherEvaluator, values, horizon, seed)
     candidate = render_candidate(evaluator, values, horizon, seed)
     config = evaluator.config
@@ -502,7 +500,9 @@ function _run_launcher(read_output, evaluator::LauncherEvaluator, values, horizo
     daily_path = joinpath(directory, "output_daily.jld2")
     summary_path = joinpath(directory, "summary.jld2")
     _write_json(config_path, candidate)
-    cmd = _launcher_command(config, config_path, daily_path, summary_path)
+    cmd = _candidate_launcher_command(directory, config.julia_bin, config.project_dir, config.advanced_cli;
+        threads=config.threads, compiled_modules=config.compiled_modules, write_summary=config.write_summary,
+        write_household_attack_rate=config.write_household_attack_rate)
     report = Dict{String,Any}("status" => "failed", "score" => nothing,
         "horizon" => horizon, "seed" => seed, "command" => collect(cmd),
         "fitted_parameters" => Dict(String(k) => v for (k,v) in values),
@@ -566,7 +566,44 @@ function (evaluator::LauncherEvaluator)(values, horizon, seed)
     end
 end
 
-function _score_launcher_output(evaluator::LauncherEvaluator, report, daily_path, horizon, values, seed)
+function _reported_household_attack_rate(report, daily_path, horizon, expected_trajectories; reused)
+    path = joinpath(dirname(daily_path), HOUSEHOLD_ATTACK_RATE_FILE)
+    summary = get(report, "household_attack_rate", nothing)
+    if summary === nothing
+        if isfile(path)
+            summary = JSON.parsefile(path)
+        elseif reused && HOUSEHOLD_ATTACK_RATE_OPTION ∉ get(report, "command", String[])
+            return nothing
+        else
+            error("launcher household attack rate summary is missing: $path")
+        end
+    end
+    summary isa AbstractDict &&
+        get(summary, "method", nothing) == HOUSEHOLD_ATTACK_RATE_METHOD &&
+        get(summary, "horizon", nothing) == horizon &&
+        get(summary, "followup_days", nothing) == HOUSEHOLD_FOLLOWUP_DAYS &&
+        get(summary, "last_infection_cutoff", nothing) == horizon - HOUSEHOLD_FOLLOWUP_DAYS ||
+        error("invalid household attack rate metadata: $path")
+    function valid_counts(group)
+        group isa AbstractDict || return false
+        contacts = get(group, "contacts", nothing)
+        cases = get(group, "secondary_cases", nothing)
+        contacts isa Int && cases isa Int && 0 <= cases <= contacts || return false
+        isequal(get(group, "attack_rate", missing), contacts == 0 ? nothing : cases / contacts)
+    end
+    trajectories = get(summary, "trajectories", nothing)
+    trajectories isa AbstractVector && length(trajectories) == expected_trajectories &&
+        all(row isa AbstractDict && get(row, "trajectory_id", nothing) == id &&
+            valid_counts(get(row, "households", nothing)) && valid_counts(get(row, "care_units", nothing))
+            for (id, row) in enumerate(trajectories)) || error("invalid household attack rate trajectories: $path")
+    summary
+end
+
+function _score_launcher_output(evaluator::LauncherEvaluator, report, daily_path, horizon, values, seed; reused=false)
+    if evaluator.config.write_household_attack_rate
+        report["household_attack_rate"] = _reported_household_attack_rate(report, daily_path, horizon,
+            evaluator.config.num_trajectories; reused)
+    end
     policy = evaluator.checkpoint_policy
     windows = policy === nothing ? CountWindow[] : _checkpoint_windows(policy, horizon)
     result = score_daily(daily_path, evaluator.targets, horizon;
@@ -651,6 +688,10 @@ function _slurm_array_active(options::SlurmOptions, jobid::String)
     if !success(process)
         detail = strip(String(take!(errors)))
         occursin("Invalid job id specified", detail) && return false
+        if occursin("Socket timed out", detail)
+            @warn "Slurm queue query timed out" jobid detail
+            return nothing
+        end
         error("squeue failed for Slurm array $jobid: $detail")
     end
     !isempty(strip(String(take!(output))))
@@ -731,11 +772,12 @@ function _evaluate_candidates_slurm(evaluator, proposals, horizon, seeds, execut
         "--output=$output_log", "--error=$error_log",
         worker_script, config.julia_bin, controller_project, worker_source, list_file, config.julia_bin,
         config.project_dir, config.advanced_cli, string(config.timeout_seconds),
-        string(config.threads), string(config.compiled_modules), string(config.write_summary)])
+        string(config.threads), string(config.compiled_modules), string(config.write_summary),
+        string(config.write_household_attack_rate)])
     command = _slurm_command(slurm.submit_command, submit_args...)
     raw_jobid = strip(read(command, String))
     isempty(raw_jobid) && error("sbatch returned an empty job ID")
-    jobid = first(split(raw_jobid, ';'))
+    jobid = String(first(split(raw_jobid, ';'; limit=2)))
     evaluator.active_slurm_jobs[jobid] = slurm
 
     seen = falses(length(tasks))
@@ -768,7 +810,10 @@ function _evaluate_candidates_slurm(evaluator, proposals, horizon, seeds, execut
     end
 
     try
+        execution.progress && println(stderr, "day=$horizon round=$round/$max_rounds slurm_jobid=$jobid")
         deadline = time() + slurm.wait_timeout_seconds
+        queue_timeouts = 0
+        inactive_since = nothing
         while !all(seen)
             collect_ready!()
             all(seen) && break
@@ -781,14 +826,24 @@ function _evaluate_candidates_slurm(evaluator, proposals, horizon, seeds, execut
                 fail_pending!("Slurm candidate array exceeded wait_timeout_seconds")
                 break
             end
-            if !_slurm_array_active(slurm, jobid)
-                collect_ready!()
-                if !all(seen)
-                    sleep(min(max(slurm.poll_interval_seconds, 1.0), 5.0))
+            active = _slurm_array_active(slurm, jobid)
+            if active === nothing
+                queue_timeouts += 1
+                queue_timeouts <= 5 ||
+                    error("squeue timed out repeatedly for Slurm array $jobid")
+                inactive_since = nothing
+            elseif active
+                queue_timeouts = 0
+                inactive_since = nothing
+            else
+                queue_timeouts = 0
+                # The shared filesystem can expose the worker status after squeue drops the task.
+                inactive_since = something(inactive_since, time())
+                if time() - inactive_since >= 30.0
                     collect_ready!()
+                    all(seen) || fail_pending!("Slurm array ended without a worker status artifact")
+                    break
                 end
-                all(seen) || fail_pending!("Slurm array ended without a worker status artifact")
-                break
             end
             sleep(slurm.poll_interval_seconds)
         end

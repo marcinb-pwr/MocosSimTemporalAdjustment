@@ -1,0 +1,132 @@
+# Screen school and class contact rates around the validated candidate 70.
+# The reference configuration supplies the Saxony calendar and severity.
+[launcher]
+project_dir = "${MOCOSSIM_LAUNCHER_DIR}"
+base_config = "${MOCOSSIM_STARTING_CONFIG}"
+input_base_dir = "${MOCOSSIM_INPUT_DIR}"
+output_dir = "../runs/dec14-school-start"
+threads = 1
+num_trajectories = 1
+timeout_seconds = 7200.0
+compiled_modules = true
+write_summary = false
+write_household_attack_rate = true
+
+[execution]
+backend = "slurm"
+max_workers = 32
+progress = true
+progress_interval_seconds = 30.0
+
+[execution.slurm]
+cpus_per_task = 1
+memory = "6G"
+time_limit = "02:15:00"
+poll_interval_seconds = 10.0
+
+[search]
+# First wave, spring-wave case deficit, and the later low-incidence phase.
+horizons = [120, 240, 298, 360]
+random_starts = 19
+survivors = 4
+repetitions = 2
+min_successful_replicates = 2
+initial_radius = 0.15
+seed = 2026121502
+
+[starting_point]
+objective = "cumulative_counts"
+paired_parameter = "transmission_probabilities.school"
+prefer_control_value = false
+validation_repetitions = 1
+minimum_improvement = 0.02
+max_score_regression = 0.03
+relative_count_allowance = 0.05
+fit_profile = "dec14.toml"
+fit_use_starting_metrics = true
+
+# These three trials and the control form a two-by-two comparison at
+# candidate 70's household transmission and mild detection settings.
+[[starting_point.trials]]
+"transmission_probabilities.school" = 0.14
+
+[[starting_point.trials]]
+"transmission_probabilities.class" = 0.08
+
+[[starting_point.trials]]
+"transmission_probabilities.school" = 0.14
+"transmission_probabilities.class" = 0.08
+
+[starting_point.wide]
+random_starts = 59
+survivors = 9
+max_workers = 100
+
+[starting_point.count_floors]
+daily_detections = 150
+daily_deaths = 20
+daily_age_05_14_detections = 75
+daily_age_35_59_detections = 100
+daily_age_35_59_deaths = 10
+daily_age_80_plus_deaths = 20
+
+[starting_point.fit_overrides.launcher]
+base_config = "${MOCOSSIM_STARTING_CONFIG}"
+input_base_dir = "${MOCOSSIM_INPUT_DIR}"
+
+[starting_point.fit_overrides.search]
+bayesian_batch_size = 8
+max_rounds_per_horizon = 3
+
+[starting_point.fit_overrides.execution]
+max_workers = 32
+
+[[metrics]]
+name = "daily_detections"
+file = "../gt/daily_age_total_detections.csv"
+weight = 1.0
+
+[[metrics]]
+name = "daily_deaths"
+file = "../gt/daily_age_total_deaths.csv"
+weight = 1.0
+
+[[metrics]]
+name = "daily_age_05_14_detections"
+file = "../gt/daily_age_05_14_detections.csv"
+weight = 0.25
+
+[[metrics]]
+name = "daily_age_35_59_detections"
+file = "../gt/daily_age_35_59_detections.csv"
+weight = 0.25
+
+[[metrics]]
+name = "daily_age_35_59_deaths"
+file = "../gt/daily_age_35_59_deaths.csv"
+weight = 0.25
+
+[[metrics]]
+name = "daily_age_80_plus_deaths"
+file = "../gt/daily_age_80_plus_deaths.csv"
+weight = 0.25
+
+[[parameters]]
+path = "transmission_probabilities.school"
+lower = 0.05
+upper = 0.30
+
+[[parameters]]
+path = "transmission_probabilities.class"
+lower = 0.05
+upper = 0.36
+
+[[parameters]]
+path = "transmission_probabilities.household"
+lower = 0.18
+upper = 0.27
+
+[[parameters]]
+path = "mild_detection_prob"
+lower = 0.105
+upper = 0.20

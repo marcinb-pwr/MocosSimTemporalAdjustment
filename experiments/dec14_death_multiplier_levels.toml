@@ -1,0 +1,169 @@
+# Compare three exact death multipliers with the existing Saxony calendar.
+[launcher]
+project_dir = "${MOCOSSIM_LAUNCHER_DIR}"
+base_config = "${MOCOSSIM_STARTING_CONFIG}"
+input_base_dir = "${MOCOSSIM_INPUT_DIR}"
+output_dir = "../runs/dec14-death-multiplier-levels"
+threads = 1
+num_trajectories = 1
+timeout_seconds = 7200.0
+compiled_modules = true
+write_summary = false
+write_household_attack_rate = true
+
+[execution]
+backend = "slurm"
+max_workers = 32
+progress = true
+progress_interval_seconds = 30.0
+
+[execution.slurm]
+cpus_per_task = 1
+memory = "6G"
+time_limit = "02:15:00"
+poll_interval_seconds = 10.0
+
+[search]
+horizons = [120, 240, 298, 360]
+# Six contexts at three levels, including the control. Validate all complete trials.
+random_starts = 17
+survivors = 17
+repetitions = 2
+min_successful_replicates = 2
+seed = 2026121503
+
+[starting_point]
+objective = "cumulative_counts"
+paired_parameter = "initial_conditions.death_multiplier"
+paired_values = [1.0, 1.2, 1.5]
+prefer_control_value = false
+validation_repetitions = 1
+minimum_improvement = 0.02
+max_score_regression = 0.03
+relative_count_allowance = 0.05
+fit_profile = "dec14.toml"
+fit_use_starting_metrics = true
+
+# The unmodified, saved candidate 70 is the first context.
+[[starting_point.trials]]
+"transmission_probabilities.school" = 0.14
+"transmission_probabilities.class" = 0.08
+
+# The same school and class settings with a higher detection probability
+# and higher household transmission.
+[[starting_point.trials]]
+"transmission_probabilities.school" = 0.14
+"transmission_probabilities.class" = 0.08
+"transmission_probabilities.household" = 0.22
+"mild_detection_prob" = 0.17
+
+# Candidate 62 needed the smallest improvement in cumulative detections
+# among the finalists that passed the other severity-search checks.
+[[starting_point.trials]]
+"transmission_probabilities.age_coupling_param" = 0.5208754166666667
+"transmission_probabilities.household" = 0.1845915625
+"transmission_probabilities.class" = 0.12929375
+"mild_detection_prob" = 0.1574453125
+"contact_tracing.probability" = 0.3799505208333333
+
+# Candidate 62 with the lower school and class rates.
+[[starting_point.trials]]
+"transmission_probabilities.age_coupling_param" = 0.5208754166666667
+"transmission_probabilities.household" = 0.1845915625
+"transmission_probabilities.school" = 0.14
+"transmission_probabilities.class" = 0.08
+"mild_detection_prob" = 0.1574453125
+"contact_tracing.probability" = 0.3799505208333333
+
+# Candidate 63 had a lower score at all validation horizons and missed the
+# two cumulative detection checks on day 298.
+[[starting_point.trials]]
+"transmission_probabilities.age_coupling_param" = 0.50885375
+"transmission_probabilities.household" = 0.20164593749999998
+"transmission_probabilities.class" = 0.13118125000000003
+"mild_detection_prob" = 0.1250565625
+"contact_tracing.probability" = 0.38373697916666666
+
+[starting_point.count_floors]
+daily_detections = 150
+daily_deaths = 20
+daily_age_05_14_detections = 75
+daily_age_35_59_detections = 100
+daily_age_35_59_deaths = 10
+daily_age_80_plus_deaths = 20
+
+[starting_point.fit_overrides.launcher]
+base_config = "${MOCOSSIM_STARTING_CONFIG}"
+input_base_dir = "${MOCOSSIM_INPUT_DIR}"
+
+[starting_point.fit_overrides.search]
+bayesian_batch_size = 8
+max_rounds_per_horizon = 3
+
+[starting_point.fit_overrides.execution]
+max_workers = 32
+
+[[metrics]]
+name = "daily_detections"
+file = "../gt/daily_age_total_detections.csv"
+weight = 1.0
+
+[[metrics]]
+name = "daily_deaths"
+file = "../gt/daily_age_total_deaths.csv"
+weight = 1.0
+
+[[metrics]]
+name = "daily_age_05_14_detections"
+file = "../gt/daily_age_05_14_detections.csv"
+weight = 0.25
+
+[[metrics]]
+name = "daily_age_35_59_detections"
+file = "../gt/daily_age_35_59_detections.csv"
+weight = 0.25
+
+[[metrics]]
+name = "daily_age_35_59_deaths"
+file = "../gt/daily_age_35_59_deaths.csv"
+weight = 0.25
+
+[[metrics]]
+name = "daily_age_80_plus_deaths"
+file = "../gt/daily_age_80_plus_deaths.csv"
+weight = 0.25
+
+[[parameters]]
+path = "initial_conditions.death_multiplier"
+lower = 1.0
+upper = 1.5
+
+[[parameters]]
+path = "transmission_probabilities.school"
+lower = 0.05
+upper = 0.30
+
+[[parameters]]
+path = "transmission_probabilities.class"
+lower = 0.05
+upper = 0.36
+
+[[parameters]]
+path = "transmission_probabilities.household"
+lower = 0.18
+upper = 0.27
+
+[[parameters]]
+path = "mild_detection_prob"
+lower = 0.105
+upper = 0.20
+
+[[parameters]]
+path = "transmission_probabilities.age_coupling_param"
+lower = 0.43
+upper = 0.59
+
+[[parameters]]
+path = "contact_tracing.probability"
+lower = 0.20
+upper = 0.45

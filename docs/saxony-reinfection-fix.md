@@ -46,22 +46,22 @@ julia --project=. -e 'using Pkg; Pkg.instantiate()'
 
 ## Install in the launcher environment
 
-From the MocosSimTemporalAdjustment repository root, for a launcher checkout
-located at `./MocosSimLauncher`:
+The [current launcher setup](../README.md#set-up-the-bundled-saxony-profiles)
+pins a descendant of both fixes with support for age-specific hospitalization.
+Verify the version in the launcher project used by the workers.
 
 ```sh
-julia --project=./MocosSimLauncher -e '
+julia --project="$MOCOSSIM_LAUNCHER_DIR" -e '
 using Pkg
-Pkg.add(PackageSpec(
-    url="https://github.com/marcinb-pwr/MocosSim",
-    rev="ad945c004763f544da4f80d7ea433625147c29d6"))
+Pkg.instantiate()
 using MocosSimLauncher
+model = only(p for p in values(Pkg.dependencies()) if p.name == "MocosSim")
+@assert model.git_revision == "ce086f61c621004caab0541fbfac9c60eaec69d6"
 Pkg.status("MocosSim")
 '
 ```
 
-This updates the launcher's Manifest to the fixed model revision. Installing
-the dependency only in the optimizer environment would not affect subprocess
+Installing the dependency only in the optimizer environment would not affect subprocess
 simulations. Use the Julia executable and depot used by your launcher profile.
 
 Set a new `launcher.output_dir` and `search.checkpoint_dir` in the fit TOML, then

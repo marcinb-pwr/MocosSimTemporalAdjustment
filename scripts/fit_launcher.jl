@@ -20,6 +20,7 @@ if length(ARGS) == 2
     println("Candidate workers: ", fit.execution.max_workers)
     println("Evaluate base candidate: ", !isempty(fit.initial))
     println("Threads per launcher: ", fit.evaluator.config.threads)
+    fit.evaluator.config.write_household_attack_rate && println("Household attack rate summaries enabled")
     println("Recent scoring: ", fit.evaluator.scoring)
     if fit.checkpoint_policy !== nothing
         println("Adaptive checkpoints: ", fit.checkpoint_policy.mode)

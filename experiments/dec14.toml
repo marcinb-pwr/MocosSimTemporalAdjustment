@@ -12,6 +12,7 @@ num_trajectories = 1
 timeout_seconds = 14400.0
 compiled_modules = true
 write_summary = false
+write_household_attack_rate = true
 
 [execution]
 backend = "local"
@@ -35,15 +36,15 @@ reversal_weight = 0.02
 optimizer = "bayesian"
 bayesian_batch_size = 6
 horizons = [
-  60, 90, 120, 150, 180, 210, 224, 240, 254, 270, 284, 298, 300,
+  60, 90, 120, 150, 180, 210, 224, 240, 254, 270, 284, 298,
   312, 326, 340, 354, 368, 382, 396, 410, 424, 438, 450, 466, 480, 494, 508,
   522, 536, 550, 564, 578, 592, 606, 620, 634, 648, 662, 676, 690, 704, 718, 730,
 ]
 include_base_candidate = true
 refit_previous_intervals = 1
 survivors = 6
-random_starts = 16
-trials_per_survivor = 2
+random_starts = 8
+trials_per_survivor = 1
 repetitions = 3
 min_successful_replicates = 2
 max_rounds_per_horizon = 2
