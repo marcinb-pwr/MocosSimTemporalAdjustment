@@ -17,6 +17,8 @@ job="s240-${work##*-}"
 launcher_rev=bd1bdaddef39a2039eb236e87d19bd64e6bb8a47
 export JULIA_DEPOT_PATH="${STAGE1_DEPOT:-$HOME/.julia-1.7.0:}"
 export JULIA_LOAD_PATH="@:@stdlib" JULIA_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+# Use the same Git client and network configuration as the worktree fetches.
+export JULIA_PKG_USE_CLI_GIT=true
 export GIT_LFS_SKIP_SMUDGE=1
 cd "$repo"
 run_stage() {

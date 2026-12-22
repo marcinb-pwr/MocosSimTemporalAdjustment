@@ -42,6 +42,18 @@ The controller requests 1 CPU, 6G and 24 hours. Each simulation requests
 1 CPU, 8G and 135 minutes, with a launcher timeout of 120 minutes.
 Both levels of sbatch export the environment.
 
+The WCSS script sets `JULIA_PKG_USE_CLI_GIT=true` before instantiating the
+launcher so that Julia 1.7.0 uses the same Git client as the worktree fetches.
+If an older checkout failed in LibGit2 while fetching MocosSim, use the
+existing work directory. When `submission-attempted` is absent, run
+
+```bash
+JULIA_PKG_USE_CLI_GIT=true bash "$work/MocosSimTemporalAdjustment/scripts/stage1_wcss.sh" submit
+```
+
+If Git also fails, check `git ls-remote https://github.com/marcinb-pwr/MocosSim HEAD`
+on the login node. The pinned manifest and the local package cache can stay in place.
+
 ## Design
 
 The [profile](../experiments/stage1_240.toml) sets the ranges and budget.
