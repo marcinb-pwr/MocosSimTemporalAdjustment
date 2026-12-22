@@ -3,18 +3,20 @@
 Fit MocosSim parameters to progressively longer day prefixes, keeping several
 plausible candidates at each step. Uses a bounded candidate queue and invokes
 MocosSimLauncher in separate Julia processes. Tested with Julia **1.7.0** and
-launcher branch **`codex/hospitalization-by-age`**, revision
-[`67eac68`](https://github.com/marcinb-pwr/MocosSimLauncher/commit/67eac68c741e1e9bb92c2ca873a816581e8ca2eb).
+launcher branch **`codex/reinfection-reports`**, revision
+`6db698cfb93512e0224b2d802001a2baf994f117`.
 Its manifest pins [MocosSim 0.4.2](https://github.com/marcinb-pwr/MocosSim/commit/ce086f61c621004caab0541fbfac9c60eaec69d6).
 
 ## Run a small test locally first
 
 Use a Julia 1.7.0 executable for every command below (`julia --version`).
-These commands assume sibling repository directories, starting in their parent:
+The following commands assume sibling checkouts of both projects.
+Use the [replay package](docs/dec14-calibration.md#replay-one-winner-without-optimization)
+to move the source to a cluster without changing existing checkouts.
 
 ```sh
-git clone --branch codex/hospitalization-by-age https://github.com/marcinb-pwr/MocosSimLauncher.git
-git -C MocosSimLauncher switch --detach 67eac68c741e1e9bb92c2ca873a816581e8ca2eb
+git -C MocosSimLauncher fetch --no-tags origin 6db698cfb93512e0224b2d802001a2baf994f117
+git -C MocosSimLauncher switch --detach 6db698cfb93512e0224b2d802001a2baf994f117
 # MocosSimTemporalAdjustment should contain this integration's changes.
 julia --project=MocosSimLauncher -e 'using Pkg; Pkg.instantiate()'
 julia --project=MocosSimTemporalAdjustment -e 'using Pkg; Pkg.instantiate(); Pkg.test()'
@@ -58,9 +60,8 @@ dedicated launcher checkout so the model pin applies to its own Julia project.
 ```sh
 git lfs install --local
 git lfs pull --include='experiments/*.jld2' --exclude=''
-git clone --branch codex/hospitalization-by-age --no-checkout \
-  https://github.com/marcinb-pwr/MocosSimLauncher.git ../MocosSimLauncher-saxony
-git -C ../MocosSimLauncher-saxony switch --detach 67eac68c741e1e9bb92c2ca873a816581e8ca2eb
+git -C ../MocosSimLauncher fetch --no-tags origin 6db698cfb93512e0224b2d802001a2baf994f117
+git -C ../MocosSimLauncher worktree add --detach ../MocosSimLauncher-saxony 6db698cfb93512e0224b2d802001a2baf994f117
 julia --project=../MocosSimLauncher-saxony -e '
 using Pkg
 Pkg.instantiate()
@@ -565,12 +566,10 @@ Single-trajectory runs of the refreshed baseline completed through days 550 and
 600 on Julia 1.7.0, peaking at 2.26 and 3.00 GiB RSS. Reproduction details and
 measured results are in [`experiments/omicron_smoke_results.json`](experiments/omicron_smoke_results.json).
 These establish runtime stability for one seed, not a calibrated Omicron fit.
-The tested launcher's daily exporter reconstructs infections from final
-per-person records and keeps one detection timestamp per person. Reinfections
-can therefore change historical exported counts: extending the same-seed run
-from 550 to 600 days changed earlier infection/detection series, while the death
-and hospitalization prefixes matched. Event-based daily incidence accounting in
-MocosSimLauncher needs to be addressed before interpreting long-run fit scores.
+The historical smoke test used an exporter that retained at most one infection
+and detection per person. The episode-aware launcher above records each event
+at simulation time. Start a fresh fit or replay the selected seeds to compute
+comparable scores. See [episode reporting and replay](docs/dec14-calibration.md#episode-reporting-and-replay).
 
 ### Measure memory for 4, 6 and 8 workers
 

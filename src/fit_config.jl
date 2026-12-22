@@ -200,6 +200,7 @@ function fit_launcher(path::AbstractString; resume_from::Union{Nothing,AbstractS
     fit = load_fit_config(path)
     if fit.execution.progress
         println(stderr, "Fit profile: ", abspath(path))
+        println(stderr, "Daily reporting ", something(_daily_reporting(fit.evaluator), "unspecified"))
         tolerance = fit.checkpoint_policy !== nothing && fit.checkpoint_policy.mode === :autonomous ?
                     "learned at each horizon" : fit.options.score_tolerance
         println(stderr,"Simulation seeds per candidate: ",fit.options.repetitions,
@@ -244,6 +245,7 @@ function fit_launcher(path::AbstractString; resume_from::Union{Nothing,AbstractS
     _write_json(joinpath(fit.evaluator.config.output_dir, "best_config.json"), candidate)
     _write_json(joinpath(fit.evaluator.config.output_dir, "fit_result.json"),
         Dict("score" => best.score, "horizon" => best.horizon,
+             "daily_reporting" => get(checkpoint, :daily_reporting, nothing),
              "optimizer" => String(get(checkpoint, :optimizer, :heuristic)),
              "bayesian_batch_size" => get(checkpoint, :optimizer, :heuristic) === :bayesian ?
                  get(checkpoint, :bayesian_batch_size, 8) : nothing,

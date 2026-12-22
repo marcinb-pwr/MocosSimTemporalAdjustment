@@ -316,3 +316,78 @@ end
         @test_throws ArgumentError load_fit_config(profile_path)
     end
 end
+
+@testset "episode series are coherent before scoring" begin
+    values = Dict{String,Vector{Int}}("daily_first_infections"=>[1, 0])
+    for (name, age_key) in (("infections","infections"), ("reinfections","reinfections"),
+                           ("detections","detections"), ("deaths","deaths"),
+                           ("hospitalizations","hospitalization_admissions"), ("hospital_releases","hospitalization_releases"))
+        counts = name in ("infections","detections") ? [1,1] : name == "reinfections" ? [0,1] : [0,0]
+        values["daily_$name"] = counts
+        for age in ("00_04","05_14","15_34","35_59","60_79","80_plus")
+            values["daily_age_$(age)_$age_key"] = age == "15_34" ? counts : [0,0]
+        end
+        for strain in ("chinese","british","delta","omicron")
+            values["daily_variant_$(name)_$strain"] = strain == "delta" ? [counts[1],0] :
+                strain == "omicron" ? [0,counts[2]] : [0,0]
+        end
+        name in ("detections", "deaths") && (values["daily_age_total_$name"] = counts)
+    end
+    @test isnothing(MTA._check_episode_series(values, 2))
+    @test_throws ErrorException MTA._check_episode_series(Dict(), 2)
+    for (key, bad) in (("daily_age_15_34_infections", [1,0]), ("daily_first_infections", [1,1]),
+                       ("daily_variant_deaths_omicron", [1,1]), ("daily_age_total_detections", [1,0]))
+        @test_throws ErrorException MTA._check_episode_series(merge(values, Dict(key=>bad)), 2)
+    end
+    # Totals alone cannot detect an earlier Delta detection relabelled as Omicron.
+    wrong = merge(values, Dict("daily_variant_detections_delta"=>[0,0], "daily_variant_detections_omicron"=>[1,1]))
+    @test_throws ErrorException MTA._check_episode_series(wrong, 2)
+    mktempdir() do directory
+        project, seed_path, _ = fixture_project(directory)
+        config = LauncherConfig(project_dir=project, base_config=seed_path)
+        evaluator = LauncherEvaluator(config, Dict(:school=>"transmission_probabilities.school"),
+                                      [MetricTarget("daily_detections", [1,1])])
+        @test isnothing(MTA._daily_reporting(evaluator))
+        open(joinpath(project, "Project.toml"), "a") do io
+            println(io, "\n[mocossim]\ndaily_reporting = \"episodes-v1\"")
+        end
+        @test MTA._daily_reporting(evaluator) == "episodes-v1"
+        for (tag, data) in (("ok",values), ("legacy", Dict("daily_detections"=>[1,1])), ("wrong",wrong))
+            path = joinpath(directory, tag * ".jld2")
+            jldopen(path, "w") do f
+                group = JLD2.Group(f, "1")
+                for (key, counts) in data
+                    group[key] = counts
+                end
+            end
+            report = Dict{String,Any}()
+            evaluate() = MTA._score_launcher_output(evaluator, report, path, 2, Dict(:school=>0.25), 3; reused=true)
+            if tag == "ok"
+                @test evaluate() == 0
+                @test report["daily_reporting"] == "episodes-v1"
+            else
+                @test_throws ErrorException evaluate()
+            end
+        end
+    end
+end
+
+@testset "old checkpoint scores cannot advance episode-based reporting" begin
+    mktempdir() do directory
+        temporal = [TemporalParameter(:transmission,"unused",0.05,1.0,[2,4],[0.5,0.5,0.5])]
+        parameters = MTA._temporal_parameters(temporal)
+        options = SearchOptions(horizons=[2,4], random_starts=1, survivors=1,
+                                score_tolerance=1.0, checkpoint_dir=directory)
+        calls = Int[]
+        evaluate = (values, horizon, seed) -> (push!(calls,horizon); 0.1)
+        temporal_search(evaluate, parameters; options, temporal)
+        path = joinpath(directory, "stage_001_day_2.jls")
+        saved = load_checkpoint(path)
+        @test saved.accepted
+        MTA._save_checkpoint(path, merge(saved, (; daily_reporting="other-method")))
+        empty!(calls)
+        @test_throws ArgumentError temporal_search(evaluate, parameters; options, temporal, resume_from=path)
+        temporal_search(evaluate, parameters; options, temporal, warm_start_from=path)
+        @test unique(calls) == [2,4]
+    end
+end
