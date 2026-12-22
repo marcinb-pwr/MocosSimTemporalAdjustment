@@ -1,0 +1,45 @@
+# All proposals are simulated once per seed from the start through day 240.
+# Changing this file requires a new run directory.
+[search]
+seeds = [1683809863, 1392089681, 641169193] # third reserved for finalists
+design_seed = 24046
+initial = 50
+rounds = 7                 # includes the initial round
+batch = 25
+explore = 5                # other 20 selected by the GP
+finalists = 9              # plus control
+patience = 3
+relative_gain = 0.01
+timing_offset = 0.04
+max_repair_tasks = 10      # shared across all automatic repairs
+
+[slurm]
+max_workers = 100
+memory = "8G"
+time_limit = "02:15:00"
+timeout_seconds = 7200
+
+# Absolute relative error limits on the paired mean of the counts.
+# DF is the ratio of the pooled counts. HAR is descriptive only.
+[limits]
+early_totals = 0.25
+detections = 0.10
+deaths = 0.15
+detections_05_14 = 0.10
+deaths_15_59 = 0.10
+deaths_80_plus = 0.20
+dark_figure = [2.5, 4.0]
+
+# Control is exempt. All other candidates must have class > school.
+[bounds]
+"transmission_probabilities.school" = [0.025, 0.10]
+"transmission_probabilities.class" = [0.050, 0.175]
+"transmission_probabilities.age_coupling_param" = [0.50, 0.58]
+"transmission_probabilities.household" = [0.18, 0.26]
+"mild_detection_prob" = [0.12, 0.17]
+"mild_detection_delay" = [2.70, 3.70]
+"contact_tracing.probability" = [0.35, 0.48]
+"household_params.trace_prob" = [0.22, 0.32]
+"initial_conditions.hospitalization_multiplier_by_age.00_14" = [0.40, 0.80]
+"initial_conditions.hospitalization_multiplier_by_age.15_34" = [0.45, 0.80]
+"initial_conditions.hospitalization_multiplier_by_age.35_59" = [0.45, 0.80]

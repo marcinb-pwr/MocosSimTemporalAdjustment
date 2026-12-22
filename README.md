@@ -7,6 +7,10 @@ launcher branch **`codex/reinfection-reports`**, revision
 `6db698cfb93512e0224b2d802001a2baf994f117`.
 Its manifest pins [MocosSim 0.4.2](https://github.com/marcinb-pwr/MocosSim/commit/ce086f61c621004caab0541fbfac9c60eaec69d6).
 
+For iterative calibration on a **fixed first 240 days** see the
+[WCSS stage 1 guide](docs/stage1-240.md). It uses the merged episode-aware
+launcher, evaluates three prefixes per trajectory and stops before the longer fit.
+
 ## Run a small test locally first
 
 Use a Julia 1.7.0 executable for every command below (`julia --version`).
