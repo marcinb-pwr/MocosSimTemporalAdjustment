@@ -1,0 +1,58 @@
+# Follow-up in a fresh worktree linked to a completed Hart run.
+[search]
+seeds = [1683809863, 1392089681, 641169193]
+design_seed = 240176
+initial = 50
+rounds = 7
+batch = 25
+explore = 5
+finalists = 9
+patience = 3
+relative_gain = 0.01
+timing_offset = 0.04
+max_repair_tasks = 10
+
+[search.hart]
+control_index = 176
+timing_index = 126
+# One offset per block of 30-day bins, only for the two listed curves.
+block_ends = [1, 3, 6, 7, 8]
+curves = ["infection_modulation", "mild_detection_modulation"]
+household = 0.230
+school = 0.005
+class = 0.015
+detection_scale = 0.95
+age_scales = [1.0, 1.005, 1.02, 1.04]
+# Search limit relative to the control, scaled by the smaller proportional
+# drop in school and class. Fixed paired pilots above deliberately test more.
+coupled_age_max_increase = 0.015
+
+[slurm]
+max_workers = 100
+memory = "8G"
+time_limit = "02:15:00"
+timeout_seconds = 7200
+
+[limits]
+early_totals = 0.25
+detections = 0.10
+deaths = 0.15
+detections_05_14 = 0.10
+deaths_15_59 = 0.10
+deaths_80_plus = 0.20
+dark_figure = [2.5, 4.8]
+# Soft cost only, pooled ordinary-household HAR at day 240.
+household_har_band = [0.24, 0.26]
+
+[bounds]
+"transmission_probabilities.school" = [0.0, 0.035]
+"transmission_probabilities.class" = [0.005, 0.070]
+"transmission_probabilities.household" = [0.210, 0.245]
+"contact_tracing.probability" = [0.40, 0.55]
+"initial_conditions.hospitalization_multiplier_by_age.00_14" = [0.30, 0.60]
+"initial_conditions.hospitalization_multiplier_by_age.15_34" = [0.35, 0.60]
+"mild_detection_prob" = [0.120, 0.145]
+"transmission_probabilities.age_coupling_param" = [0.550, 0.600]
+"mild_detection_delay" = [2.70, 3.70]
+"household_params.trace_prob" = [0.22, 0.32]
+"initial_conditions.hospitalization_multiplier_by_age.35_59" = [0.45, 0.80]

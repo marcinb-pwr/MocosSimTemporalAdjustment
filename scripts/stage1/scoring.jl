@@ -108,5 +108,13 @@ function assess(replicates, target, limits)
     result["excess"] = failures
     result["objective"] = result["loss"] + maximum(values(failures); init=0.0)
     result["har_240"] = Dict(g => pool_har(replicates, g) for g in ("households", "care_units"))
+    if haskey(limits, "household_har_band")
+        # A soft preference only. Keep the GT loss and hard acceptance tests unchanged.
+        a, b = limits["household_har_band"]
+        rate = result["har_240"]["households"]["attack_rate"]
+        rate === nothing && error("Cannot score household HAR without eligible contacts")
+        result["har_penalty"] = max(0.0, a-rate, rate-b)
+        result["objective"] += result["har_penalty"]
+    end
     result
 end

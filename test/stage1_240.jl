@@ -42,6 +42,26 @@ include(joinpath(@__DIR__, "..", "scripts", "stage1_240.jl"))
     @test haskey(poor["excess"], "120_dark_figure")
     @test haskey(S.assess([replicate(0.7,1)], target, profile["limits"])["excess"], "240_deaths")
 
+    hart = TOML.parsefile(joinpath(S.ROOT, "experiments", "stage1_240_hart.toml"))
+    S.validate(hart)
+    @testset "Hart preferences keep GT and care units separate" begin
+        limits = hart["limits"]
+        row = replicate(1,1; df=4.8)
+        scored = S.assess([row], target, limits)
+        @test isempty(scored["excess"])
+        @test scored["har_penalty"] ≈ 0.04
+        @test scored["objective"] ≈ scored["loss"] + 0.04
+        row["har"]["households"] = Dict("contacts"=>12, "secondary_cases"=>3)
+        row["har"]["care_units"] = Dict("contacts"=>50, "secondary_cases"=>49)
+        @test S.assess([row], target, limits)["har_penalty"] == 0
+        over = S.assess([replicate(1,1; df=4.9)], target, limits)
+        @test Set(keys(over["excess"])) == Set(["120_dark_figure","180_dark_figure","240_dark_figure"])
+        @test !haskey(stats, "har_penalty")
+        bad = deepcopy(hart)
+        bad["limits"]["household_har_band"] = [0.26,0.24]
+        @test_throws ErrorException S.validate(bad)
+    end
+
     mktempdir() do dir
         # A tiny input schema exercises rendering without a launcher or WCSS data.
         write(joinpath(dir,"Project.toml"), "[mocossim]\ndaily_reporting = \"episodes-v1\"\n")
@@ -94,6 +114,61 @@ include(joinpath(@__DIR__, "..", "scripts", "stage1_240.jl"))
         @test c["imported_cases"] == base["imported_cases"]
         @test c["window_start"] == 0 && c["stop_simulation_time"] == 240
         @test S.in_directory(ev,dir).config.output_dir == dir
+
+        @testset "Hart follow-up with paired age coupling" begin
+            ref = deepcopy(cfg)
+            for (key,value) in [(S.SCHOOL,0.025),(S.CLASS,0.05),(S.AGE_COUPLING,0.567),
+                                (S.HOUSEHOLD,0.182),("mild_detection_prob",0.137),
+                                ("$(S.AGE_FACTOR).00_14",0.4),("$(S.AGE_FACTOR).15_34",0.45),
+                                ("$(S.AGE_FACTOR).35_59",0.52)]
+                S.MTA._set_path!(ref,key,value)
+            end
+            options = hart["search"]["hart"]
+            values_for(x) = Dict(string(k)=>S.MTA._get_path(x,string(k)) for k in keys(d.control))
+            second = deepcopy(ref)
+            for k in S.MODULATIONS
+                second[k]["params"]["interval_values"][1:8] .= 0.6
+            end
+            screen = Dict("candidates"=>[Dict("index"=>126, "params"=>values_for(second)),
+                                         Dict("index"=>176, "params"=>values_for(ref))])
+            timing = S.hart_reference(ref,screen,options)
+            @test_throws ErrorException S.hart_reference(second,screen,options)
+            @test timing["tracing_modulation"] == ref["tracing_modulation"]
+            @test timing["infection_modulation"] == second["infection_modulation"]
+            ctl = S.prepare(ref,timing,dir; refine=true)
+            @test ctl == ref
+            h = S.design(ctl,timing,hart)
+            first_round = S.proposals(h,1,NamedTuple[])
+            @test first_round[1].params == h.control
+            @test first_round[2].params[Symbol(S.HOUSEHOLD)] == 0.23
+            @test first_round[3].params[:mild_detection_prob] ≈ 0.137*0.95
+            for (i,scale) in enumerate(options["age_scales"])
+                x = first_round[3+i]
+                @test x.params[Symbol(S.AGE_COUPLING)] ≈ 0.567*scale
+                @test x.params[Symbol(S.SCHOOL)] == 0.005
+                @test x.params[Symbol(S.CLASS)] == 0.015
+                @test all(isapprox(x.params[k],u) for (k,u) in S.decode(h,x.point))
+            end
+            archive = [(;x...,index=i,stats=Dict("objective"=>1/i)) for (i,x) in enumerate(first_round)]
+            more = S.proposals(h,2,archive)
+            @test length(more) == 25
+            rows = vcat(first_round,more)
+            @test allunique([x.params for x in rows])
+            for (i,x) in enumerate(rows)
+                i == 1 && continue
+                @test length(x.point) == h.dim
+                @test all(h.bounds[k][1] <= x.params[Symbol(k)] <= h.bounds[k][2] for k in h.paths)
+                @test x.params[Symbol(S.CLASS)] > x.params[Symbol(S.SCHOOL)]
+                @test all(isapprox(x.params[k],u) for (k,u) in S.decode(h,x.point))
+                if i > 3 + length(options["age_scales"])
+                    drop = min(1 - x.params[Symbol(S.CLASS)]/0.05, 1 - x.params[Symbol(S.SCHOOL)]/0.025)
+                    if drop > 0
+                        @test 0.567 < x.params[Symbol(S.AGE_COUPLING)] <= 0.567*(1+drop*options["coupled_age_max_increase"])
+                    end
+                end
+                @test all(x.params[Symbol("tracing_modulation.params.interval_values[$j]")] == 0.5 for j in 1:8)
+            end
+        end
 
         seen = Set()
         calls = []

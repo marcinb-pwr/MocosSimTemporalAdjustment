@@ -36,6 +36,18 @@ function validate(profile)
     1 <= profile["slurm"]["max_workers"] <= 100 || error("Invalid worker count")
     0 < profile["limits"]["dark_figure"][1] < profile["limits"]["dark_figure"][2] ||
         error("Invalid dark figure range")
+    lim = profile["limits"]
+    if haskey(lim, "household_har_band")
+        band = lim["household_har_band"]
+        length(band) == 2 && 0 <= band[1] <= band[2] <= 1 || error("Invalid household HAR band")
+    end
+    if haskey(p, "hart")
+        scales = p["hart"]["age_scales"]
+        !isempty(scales) && first(scales) == 1 && allunique(scales) && issorted(scales) ||
+            error("Expected age coupling pilots starting at scale 1")
+        p["initial"] >= 3 + length(scales) || error("Too many Hart pilots")
+        0 < p["hart"]["coupled_age_max_increase"] <= 1 || error("Invalid age coupling increase")
+    end
 end
 
 digest(path) = open(io -> bytes2hex(sha256(io)), path)
@@ -43,10 +55,16 @@ function setup(work, profile, job)
     validate(profile)
     inputs = joinpath(work, "inputs")
     output = mkpath(joinpath(work, "results"))
-    launcher = joinpath(work, "MocosSimLauncher")
+    hart = get(profile["search"], "hart", nothing)
+    launcher = isnothing(hart) ? joinpath(work, "MocosSimLauncher") :
+        realpath(joinpath(work, "hart-source", "MocosSimLauncher"))
     data_dir = realpath(joinpath(work, "data"))
     history = JSON.parsefile(joinpath(inputs, "timing.json"))
-    base = prepare(JSON.parsefile(joinpath(inputs, "control.json")), history, data_dir)
+    control = JSON.parsefile(joinpath(inputs, "control.json"))
+    if !isnothing(hart)
+        history = hart_reference(control, history, hart)
+    end
+    base = prepare(control, history, data_dir; refine=!isnothing(hart))
     d = design(base, history, profile)
     gt = truth(joinpath(ROOT, "gt"))
     targets = [MetricTarget("daily_$k", gt[k]) for k in TOTALS]
@@ -61,6 +79,7 @@ function setup(work, profile, job)
         slurm=SlurmOptions(memory=s["memory"], time_limit=s["time_limit"],
                            sbatch_args=["--job-name=$job-workers"]))
     files = [joinpath(dir, name) for dir in (ROOT, launcher) for name in ("Project.toml", "Manifest.toml")]
+    isnothing(hart) || push!(files, joinpath(launcher,"src","load_params.jl"))
     append!(files, [joinpath(inputs, f) for f in ("control.json", "timing.json")])
     append!(files, [joinpath(data_dir, f) for f in readdir(data_dir) if endswith(f, ".jld2")])
     append!(files, [joinpath(ROOT, "gt", "daily_age_$(a)_$k.csv") for a in ("total", AGES...) for k in TOTALS])
@@ -237,7 +256,8 @@ function main(args)
     length(args) == 3 && args[1] in ("--check", "--run") ||
         error("Usage: stage1_240.jl --check|--run WORKDIR JOBNAME")
     work = abspath(args[2])
-    profile = TOML.parsefile(joinpath(ROOT, "experiments", "stage1_240.toml"))
+    profile_file = islink(joinpath(work, "hart-source")) ? "stage1_240_hart.toml" : "stage1_240.toml"
+    profile = TOML.parsefile(joinpath(ROOT, "experiments", profile_file))
     ctx = setup(work, profile, args[3])
     p = ctx.d.options
     count = p["initial"] + (p["rounds"]-1)*p["batch"]
@@ -247,6 +267,7 @@ function main(args)
         render_candidate(ctx.ev, r.params, END_DAY, first(p["seeds"]))
     end
     println("Episodes v1, days 120/180/240 from each 240-day trajectory, HAR at 240")
+    println("Profile $profile_file")
     println("Up to $count configurations, $maximum_runs distinct simulations, $(p["max_repair_tasks"]) automatic repair tasks")
     println("Output $(ctx.output)")
     flush(stdout)

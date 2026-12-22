@@ -121,6 +121,65 @@ with 14 days of follow-up and a day-226 cutoff. Pool secondary cases and
 eligible contacts separately for ordinary households and care units.
 HAR is diagnostic and has no imposed target.
 
+## Hart follow-up
+
+The [Hart profile](../experiments/stage1_240_hart.toml) uses a completed
+Hart experiment with control candidate 176 in `results/best_unvalidated.json`
+and timing reference 126 in `results/screen_result.json`. Both indices
+refer to the previous experiment. The new control has index 1. Select the
+profile by linking the previous directory as `hart-source` in a fresh
+work directory. Set `previous` to the actual path before running this block.
+
+```bash
+root="$HOME/1.7.0-school_class"
+previous="$root/stage1-hart-XXXXXX"
+work=$(mktemp -d "$root/stage1-240-XXXXXX")
+(
+  set -eu
+  test -s "$previous/results/best_unvalidated.json"
+  export GIT_LFS_SKIP_SMUDGE=1
+  old="$root/MocosSimTemporalAdjustment"
+  git -C "$old" fetch --no-tags origin refs/heads/codex/stage1-240
+  git -C "$old" worktree add --detach "$work/MocosSimTemporalAdjustment" FETCH_HEAD
+  ln -s "$previous" "$work/hart-source"
+  bash "$work/MocosSimTemporalAdjustment/scripts/stage1_wcss.sh" check
+)
+```
+
+The launcher and its local PR 5 model are reused in place. Keep that
+environment and the linked data available and unchanged. Check for
+`Hart gamma timing verified` and `Profile stage1_240_hart.toml`. Once
+preflight succeeds, submit from the same shell with
+
+```bash
+bash "$work/MocosSimTemporalAdjustment/scripts/stage1_wcss.sh" submit
+```
+
+The budget stays at 200 configurations and 410 distinct trajectories
+plus up to 10 repair tasks. The first seven points include the control,
+a household-only change, an additional mild detection change and four
+paired settings with the same lower school and class parameters. These
+last four use age coupling changes of 0%, +0.5%, +2% and +4% relative to
+the control. These fixed comparisons count toward the first 50 points.
+
+For further proposals, if both school and class decrease relative to the
+control, the search increases age coupling by up to 1.5% times the smaller
+fractional decrease, subject to the static bounds. For example, an 80%
+drop in school and 70% in class permit up to +1.05%. The search scores
+the resulting counts at all three endpoints. This rule proposes a range
+of compensating values and does not guarantee unchanged totals.
+
+Only infection and mild detection modulation interpolate between the
+two references. Offsets of up to 0.04 apply to the 30-day bins grouped
+as 1, 2–3, 4–6, 7 and 8. Tracing modulation, the school calendar,
+both global severity factors and the two senior age factors stay fixed.
+The dark figure band is 2.5–4.8 at each endpoint. Day-240 ordinary
+household HAR adds the absolute distance outside 0.24–0.26 to the objective
+(0.04 at HAR 0.20). It creates no acceptance blocker. Care units remain
+separate. All count limits, the paired comparison and the loss weights
+from the original design still apply. The three seeds have been used
+in the previous experiment, so the third checks within-run stability only.
+
 ## Monitoring and recovery
 
 ```bash

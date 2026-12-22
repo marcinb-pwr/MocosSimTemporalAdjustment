@@ -60,6 +60,15 @@ if [[ "$mode" == resume && ! -e "$work/submission-attempted" ]]; then
 fi
 
 mkdir -p "$work/inputs" "$work/data" "$work/results"
+hart="$work/hart-source"
+if [[ -L "$hart" ]]; then
+    # Read the previously verified PR #5 launcher in place. Its Manifest
+    # can refer to a local MocosSim checkout next to it.
+    launcher=$(cd "$hart/MocosSimLauncher" && pwd -P)
+    STAGE1_CONTROL="$hart/results/best_unvalidated.json"
+    STAGE1_TIMING="$hart/results/screen_result.json"
+    STAGE1_DATA="$hart/data"
+fi
 copy_input() {
     local src=$1 dest=$2
     [[ -s "$dest" ]] && return 0
@@ -75,24 +84,35 @@ for f in saxony_population_v6b.jld2 events_sax_school_class_v6b_20200903.jld2 CO
     [[ -s "$work/data/$f" ]] || { echo "Missing data file $src" >&2; exit 1; }
 done
 
-if [[ ! -e "$launcher/.git" ]]; then
+if [[ ! -L "$hart" && ! -e "$launcher/.git" ]]; then
     old="$root/MocosSimLauncher"
     git -C "$old" fetch --no-tags origin "$launcher_rev"
     git -C "$old" worktree add --detach "$launcher" "$launcher_rev"
 fi
 [[ $(git -C "$launcher" rev-parse HEAD) == "$launcher_rev" ]] || { echo "Launcher revision mismatch" >&2; exit 1; }
-for dir in "$repo" "$launcher"; do
-    git -C "$dir" diff --quiet HEAD -- Project.toml Manifest.toml src scripts experiments/stage1_240.toml gt ||
-        { echo "Changed code, manifest or GT in $dir. Use a fresh checkout." >&2; exit 1; }
-done
-"$julia" --startup-file=no --project="$launcher" -e '
-    using Pkg
-    VERSION == v"1.7.0" || error("Expected Julia 1.7.0")
-    Pkg.instantiate()
-    model = only(filter(p -> p.name == "MocosSim", collect(values(Pkg.dependencies()))))
-    model.git_revision == "ce086f61c621004caab0541fbfac9c60eaec69d6" || error("Wrong MocosSim revision")
-    using MocosSimLauncher, MocosSim
-'
+git -C "$repo" diff --quiet HEAD -- Project.toml Manifest.toml src scripts experiments/stage1_240.toml experiments/stage1_240_hart.toml gt ||
+    { echo "Changed stage 1 code, profile or data. Use a fresh checkout." >&2; exit 1; }
+if [[ -L "$hart" ]]; then
+    "$julia" --startup-file=no --project="$launcher" -e '
+        using MocosSimLauncher, JSON, Random
+        VERSION == v"1.7.0" || error("Expected Julia 1.7.0")
+        cfg = JSON.parsefile(ARGS[1])
+        params = MocosSimLauncher.read_params(cfg, MersenneTwister(42))
+        params.household_timing == :hart_gamma || error("Expected Hart gamma timing")
+        println("Hart gamma timing verified")
+    ' "$work/inputs/control.json"
+else
+    git -C "$launcher" diff --quiet HEAD -- Project.toml Manifest.toml src scripts gt ||
+        { echo "Changed launcher. Use a fresh checkout." >&2; exit 1; }
+    "$julia" --startup-file=no --project="$launcher" -e '
+        using Pkg
+        VERSION == v"1.7.0" || error("Expected Julia 1.7.0")
+        Pkg.instantiate()
+        model = only(filter(p -> p.name == "MocosSim", collect(values(Pkg.dependencies()))))
+        model.git_revision == "ce086f61c621004caab0541fbfac9c60eaec69d6" || error("Wrong MocosSim revision")
+        using MocosSimLauncher, MocosSim
+    '
+fi
 "$julia" --startup-file=no --project="$repo" -e 'using Pkg; Pkg.instantiate(); using MocosSimTemporalAdjustment'
 run_stage --check
 [[ "$mode" != check ]] || exit 0
