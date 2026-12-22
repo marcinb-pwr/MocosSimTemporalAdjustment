@@ -1,6 +1,7 @@
 using CodecZlib
 using JLD2
 using JSON
+include(joinpath(@__DIR__, "..", "src", "episode_checks.jl"))
 
 length(ARGS) == 2 ||
     error("Usage: julia --project=. scripts/check_prefix_stability.jl SHORT_RUN_DIR LONG_RUN_DIR")
@@ -13,12 +14,20 @@ long_day = Int(pop!(long, "stop_simulation_time"))
 0 < short_day < long_day || error("Provide the shorter run first")
 short == long || error("The two configurations must match apart from stop_simulation_time")
 
-metrics = ("daily_infections", "daily_detections", "daily_deaths", "daily_hospitalizations")
+daily_keys(group) = sort!(filter(k -> startswith(k, "daily_"), collect(keys(group))))
 comparisons = map(1:Int(short["num_trajectories"])) do trajectory
     jldopen(joinpath(short_dir, "output_daily.jld2"), "r") do short_file
         jldopen(joinpath(long_dir, "output_daily.jld2"), "r") do long_file
             short_group = short_file[string(trajectory)]
             long_group = long_file[string(trajectory)]
+            metrics = daily_keys(short_group)
+            all(in(metrics), ("daily_infections", "daily_detections", "daily_deaths", "daily_hospitalizations")) ||
+                error("Missing core daily series")
+            metrics == daily_keys(long_group) || error("Daily series differ between runs. Check launcher revisions.")
+            if "daily_reinfections" in metrics
+                _check_episode_series(short_group, short_day)
+                _check_episode_series(long_group, long_day)
+            end
             Dict(metric => begin
                 earlier = short_group[metric]
                 later = long_group[metric]

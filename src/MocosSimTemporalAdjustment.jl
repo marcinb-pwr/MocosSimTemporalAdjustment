@@ -165,6 +165,7 @@ load_checkpoint(path::AbstractString) = open(deserialize, path)
 _evaluation_failure_hint(evaluator, horizon) = ""
 _cancel_evaluations(evaluator) = nothing
 _checkpoint_scoring(evaluator) = nothing
+_daily_reporting(evaluator) = nothing
 
 function _run_stage_batch(evaluator, proposals, horizon, seeds, execution, submission_errors; kwargs...)
     try
@@ -264,6 +265,7 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
     last_confirmed = nothing
     review_horizons = Int[]
     scoring = _checkpoint_scoring(evaluator)
+    daily_reporting = _daily_reporting(evaluator)
     checkpoint_path = resume_from === nothing ? warm_start_from : resume_from
     if checkpoint_path !== nothing
         isempty(initial) || throw(ArgumentError("initial and a checkpoint start are mutually exclusive"))
@@ -276,7 +278,9 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
         adaptive_batch_size = something(bayesian_batch_size, saved_batch_size)
         _validate_search_optimizer(selected_optimizer, adaptive_batch_size)
         same_policy = isequal(get(saved, :checkpoint_policy, nothing), policy_key)
+        same_reporting = isequal(get(saved, :daily_reporting, nothing), daily_reporting)
         if warm_start_from === nothing
+            same_reporting || throw(ArgumentError("daily reporting changed; use a fresh fit or warm_start_from to re-evaluate the saved horizon"))
             same_policy || throw(ArgumentError("resume adaptive checkpoint policy differs; use warm_start_from"))
             selected_optimizer == saved_optimizer ||
                 throw(ArgumentError("resume optimizer differs; use warm_start_from to change it"))
@@ -325,10 +329,12 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
         saved_review = autonomous && same_policy && get(saved, :needs_review, false)
         saved.accepted || saved_provisional || saved_review || warm_start_from !== nothing ||
             throw(ArgumentError("cannot resume past an unaccepted stage"))
-        advance_saved = (saved.accepted && !(enforce && !same_policy)) ||
-                        ((saved_provisional || saved_review) && warm_start_from === nothing)
-        previous_provisional = advance_saved ? (saved_provisional || saved_review) :
-                                               get(saved, :previous_provisional, false)
+        # A previous exporter's scores and gate decisions cannot certify this stage.
+        same_policy &= same_reporting
+        advance_saved = same_reporting && ((saved.accepted && !(enforce && !same_policy)) ||
+                        ((saved_provisional || saved_review) && warm_start_from === nothing))
+        previous_provisional = same_reporting && (advance_saved ? (saved_provisional || saved_review) :
+                                               get(saved, :previous_provisional, false))
         same_policy && (last_confirmed = get(saved, :last_confirmed, nothing))
         rng = deepcopy(saved.rng)
         parents = [copy(c.values) for c in saved.survivors]
@@ -365,7 +371,7 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
             advance_saved || filter!(day -> day < saved.horizon, review_horizons)
         end
         warm_start_from !== nothing && !advance_saved && execution.progress &&
-            println(stderr,"Warm start: retrying unaccepted horizon ",saved.horizon)
+            println(stderr,"Warm start: re-evaluating horizon ",saved.horizon)
         survivors = saved.survivors
         warm_start_from !== nothing && first_stage > length(options.horizons) &&
             throw(ArgumentError("warm start needs at least one remaining horizon"))
@@ -513,6 +519,7 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
                  scoring=scoring, refit_previous_intervals=refit_previous_intervals,
                  optimizer=selected_optimizer, bayesian_batch_size=adaptive_batch_size,
                  survivors=survivors, options=options, parameters=parameters)
+        isnothing(daily_reporting) || (state = merge(state, (; daily_reporting)))
         if policy !== nothing
             enforce && accepted && (last_confirmed = checkpoint_name * ".jls")
             state = merge(state, (; checkpoint_policy=policy_key, adaptive_assessment=best_assessment,
@@ -532,7 +539,7 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
             finite_candidates = [c for candidates in round_evaluations for c in candidates if isfinite(c.score)]
             decisions = [assessment(c).decision for c in finite_candidates]
             _write_json(joinpath(options.checkpoint_dir, checkpoint_name * ".json"),
-                (; horizon, policy=policy_key, status=stage_status, accepted, provisional, last_confirmed,
+                (; horizon, daily_reporting, policy=policy_key, status=stage_status, accepted, provisional, last_confirmed,
                    adaptive_reference=stage_reference, needs_review, failed_batch_retries=length(failed_batches),
                    submission_errors,
                    finite_candidates=length(finite_candidates),
@@ -568,6 +575,7 @@ function temporal_search(evaluator, parameters::Vector{Parameter};
 end
 
 include("launcher_command.jl")
+include("episode_checks.jl")
 include("launcher.jl")
 include("fit_config.jl")
 include("validation.jl")

@@ -94,17 +94,82 @@ time. Compare executed school contact timestamps with the fixed calendar
 to check how the kernels handle those boundaries.
 [Community modulation](https://github.com/marcinb-pwr/MocosSim/blob/ad945c004763f544da4f80d7ea433625147c29d6/src/params/modulations.jl#L125-L140) · [School and class kernels](https://github.com/marcinb-pwr/MocosSim/blob/ad945c004763f544da4f80d7ea433625147c29d6/src/infection_kernels.jl#L210-L329)
 
-The launcher has a separate measurement problem. A replay reproduced the
-archived day-284 arrays exactly. Extending that identical configuration and
-seed to day 298 changed 199 detection days and 267 infection days in the
-first 284 days, while the death and hospitalization series were identical
-over that prefix. The launcher takes the latest infection and detection per
-person at export time, so reinfections can rewrite old counts. An episode-based
-export should tally successful events at their event time and preserve
-prefixes. Use a same-seed prefix replay to verify it. Use testing or prevalence
-data to calibrate ascertainment after that check. The recent ratio is also
-sensitive to the lag from infection to detection at the window boundary.
-[Launcher daily export](https://github.com/marcinb-pwr/MocosSimLauncher/blob/af4f6ccb020e9168825280d9583c947617f5d3d6/src/outputs/daily_trajectories.jl#L72-L85) · [Detection callback](https://github.com/marcinb-pwr/MocosSimLauncher/blob/af4f6ccb020e9168825280d9583c947617f5d3d6/src/callback.jl#L82-L98)
+## Episode reporting and replay
+
+The historical exporter changed 199 detection days and 267 infection days
+in the first 284 days when a run was extended to day 298 with the same seed.
+The old output retained only one detection per person and used each person's
+last infection to assign the variant. Later infections could erase earlier
+detections or change the apparent variant of a much earlier case.
+
+The episode-aware launcher records each successful infection and executed
+detection when it occurs. The age and variant totals must agree with the
+daily totals. The controller checks this on local and Slurm outputs, including
+recovered workers. It checks that first infections plus reinfections equal all
+episodes and that cumulative detections and deaths for each variant never
+exceed its cumulative infections. A day d covers times [d−1, d). Scores, the
+overall dark figure and recent ratios now refer to episodes. The existing
+household attack rate still uses the transmission forest and eligible contacts.
+
+Old files lack the information required to recover all lost events. Use new
+output and checkpoint directories. Exact resume rejects a different reporting
+method. A warm start carries candidate values forward and repeats the saved
+horizon under the new reporting method. It cannot certify earlier checkpoints.
+Use a fresh fit when earlier parameters must change.
+
+### Replay one winner without optimization
+
+You can package a standalone copy from the three local Git checkouts.
+The archive includes committed code, test-independent runtime files and GT.
+It excludes simulation inputs and previous runs. Provide those on the cluster.
+
+```bash
+bash scripts/package_episode_replay.sh ../MocosSimLauncher ../MocosSimVisualizations episodes-v1.tar.gz
+scp episodes-v1.tar.gz "$USER@ui.wcss.pl:~/1.7.0-school_class/"
+```
+
+On the cluster, use a fresh directory, preserving every existing checkout.
+
+```bash
+cd "$HOME/1.7.0-school_class"
+bundle=$(mktemp -d "$PWD/episodes-v1-XXXXXX")
+tar -xzf episodes-v1.tar.gz -C "$bundle"
+export MOCOSSIM_LAUNCHER_DIR="$bundle/MocosSimLauncher"
+export JULIA_DEPOT_PATH="$HOME/.julia-1.7.0:"
+export DEC14_JULIA="$HOME/1.7.0-school_class/julia-1.7.0/bin/julia"
+cd "$bundle/MocosSimTemporalAdjustment"
+"$DEC14_JULIA" --startup-file=no --project="$MOCOSSIM_LAUNCHER_DIR" -e 'using Pkg; Pkg.instantiate(); using MocosSimLauncher'
+"$DEC14_JULIA" --startup-file=no --project=. -e 'using Pkg; Pkg.instantiate(); using MocosSimTemporalAdjustment'
+```
+
+Run from this directory or another updated TemporalAdjustment checkout.
+FIT must contain the original fit.toml, fit_result.json and
+best_config.json. Keep access to the original input data and GT paths. The
+preflight checks every rendered input against the winner, allowing only the
+seed to change. Select one seed index per Slurm task. This example assumes the
+preflight lists two seeds. Use the actual seed count of your fit.
+
+```bash
+export JULIA_DEPOT_PATH="$HOME/.julia-1.7.0:"
+export DEC14_JULIA="$HOME/1.7.0-school_class/julia-1.7.0/bin/julia"
+export FIT=/path/to/completed-fit
+export REPLAY="$(mktemp -d "$FIT/episodes_XXXXXX")"
+"$DEC14_JULIA" --startup-file=no --project=. scripts/replay_episode_reports.jl \
+  "$FIT" "$MOCOSSIM_LAUNCHER_DIR" "$REPLAY" --check
+```
+
+Check for `Daily reporting episodes-v1` before submitting. The replay uses
+the existing Slurm allocation directly and writes a new directory per seed.
+
+```bash
+sbatch --export=ALL --chdir="$PWD" --job-name=episodes --array=1-2%2 \
+  --cpus-per-task=1 --mem=8G --time=05:00:00 --output="$REPLAY/%A_%a.log" \
+  --wrap='"$DEC14_JULIA" --startup-file=no --project=. scripts/replay_episode_reports.jl "$FIT" "$MOCOSSIM_LAUNCHER_DIR" "$REPLAY" "$SLURM_ARRAY_TASK_ID"'
+```
+
+Each task writes a daily trajectory, summary, household attack rate and
+evaluation. A replay has no optimizer rounds. It leaves the original fit result
+and acceptance decision unchanged. Use a fresh dashboard output directory.
 
 To repeat the exporter check, run the launcher twice with the same candidate
 and seed, changing only `stop_simulation_time`. Keep each candidate JSON and
@@ -642,7 +707,7 @@ starts at simulation day zero.
 
 ## Hospitalization by age
 
-The [launcher configuration](https://github.com/marcinb-pwr/MocosSimLauncher/blob/67eac68c741e1e9bb92c2ca873a816581e8ca2eb/README.md#hospitalization-by-age)
+The launcher configuration
 accepts `initial_conditions.hospitalization_multiplier_by_age` in the base
 JSON. An omitted group retains the global multiplier. Each named factor
 multiplies the age- and sex-specific probability of hospitalization after
@@ -683,24 +748,26 @@ separate checkouts so existing jobs can continue using their current sources.
 The pinned launcher includes the [extra output hook](https://github.com/marcinb-pwr/MocosSimLauncher/pull/4).
 Keep the new worktree's manifest. Copying an older manifest can replace
 the model with a revision that lacks age-specific hospitalization.
-The commands preserve the original checkout and carry its daily output writer
-into the new worktree on first setup.
+Keep the new daily writer as well. Copying an older local writer would
+restore the per-person aggregation bug. The original checkout stays intact.
 
 ```bash
 dec14_wcss="$HOME/1.7.0-school_class"
 dec14_source="$dec14_wcss/MocosSimTemporalAdjustment"
 dec14_launcher="$dec14_wcss/MocosSimLauncher"
-export MOCOSSIM_LAUNCHER_DIR="$dec14_launcher-age-67eac68"
+export MOCOSSIM_LAUNCHER_DIR="$dec14_launcher-episodes-6db698c"
 export MOCOSSIM_INPUT_DIR="$dec14_source/experiments"
 
 ( set -e
-revision=67eac68c741e1e9bb92c2ca873a816581e8ca2eb
+revision=6db698cfb93512e0224b2d802001a2baf994f117
 if [ ! -e "$MOCOSSIM_LAUNCHER_DIR/.git" ]; then
-  git -C "$dec14_launcher" fetch origin refs/heads/codex/hospitalization-by-age
+  if ! git -C "$dec14_launcher" cat-file -e "$revision^{commit}" 2>/dev/null; then
+    git -C "$dec14_launcher" fetch --no-tags origin "$revision"
+  fi
   git -C "$dec14_launcher" worktree add --detach "$MOCOSSIM_LAUNCHER_DIR" "$revision"
-  cp "$dec14_launcher/src/outputs/daily_trajectories.jl" "$MOCOSSIM_LAUNCHER_DIR/src/outputs/daily_trajectories.jl"
 fi
 test "$(git -C "$MOCOSSIM_LAUNCHER_DIR" rev-parse HEAD)" = "$revision"
+git -C "$MOCOSSIM_LAUNCHER_DIR" diff --exit-code HEAD -- src Project.toml Manifest.toml
 "$DEC14_JULIA" --startup-file=no --project="$MOCOSSIM_LAUNCHER_DIR" -e '
   using Pkg
   Pkg.instantiate()

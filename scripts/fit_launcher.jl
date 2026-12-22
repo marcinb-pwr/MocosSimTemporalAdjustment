@@ -7,6 +7,7 @@ end
 
 if length(ARGS) == 2
     fit = load_fit_config(ARGS[1])
+    println("Daily reporting ", something(MocosSimTemporalAdjustment._daily_reporting(fit.evaluator), "unspecified"))
     println("Configuration valid; no simulation started.")
     println("Horizons: ", fit.options.horizons)
     println("Optimizer: ", something(fit.optimizer, :heuristic))

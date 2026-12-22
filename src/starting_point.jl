@@ -614,6 +614,8 @@ function search_starting_point(path::AbstractString; check::Bool=false, wide::Bo
     println("Maximum $(plan.max_screen + plan.max_validation) simulations on the ", fit.execution.backend, " backend")
     plan.objective === :cumulative_counts && println("Starting point scoring and validation use cumulative counts through each horizon")
     fit.evaluator.config.write_household_attack_rate && println("Household attack rate summaries enabled")
+    daily_reporting = _daily_reporting(fit.evaluator)
+    println("Daily reporting ", something(daily_reporting, "unspecified"))
     if check
         if retry_missing
             _check_starting_repair(plan, previous_screen, previous_validation)
@@ -642,7 +644,7 @@ function search_starting_point(path::AbstractString; check::Bool=false, wide::Bo
         plan.screen_seeds, plan.screen_pairs, screen_directory; previous_directory=previous_screen, retry_missing)
     shortlist = _starting_shortlist(plan, screen.candidates)
     _write_json(joinpath(directory, "screen_result.json"),
-        (; objective=plan.objective, seeds=plan.screen_seeds, minimum_pairs=plan.screen_pairs, candidates=screen.candidates,
+        (; daily_reporting, objective=plan.objective, seeds=plan.screen_seeds, minimum_pairs=plan.screen_pairs, candidates=screen.candidates,
            finalists=getfield.(shortlist, :index), paired_parameter=plan.paired_parameter,
            paired_values=plan.paired_values, matched_pairs=_starting_matched_pairs(plan, screen.candidates)))
 
@@ -675,7 +677,7 @@ function search_starting_point(path::AbstractString; check::Bool=false, wide::Bo
         fit_profile = _starting_fit_profile(plan, directory, seed_path)
     end
     _write_json(joinpath(directory, "starting_point_result.json"),
-        (; status, objective=plan.objective, profile=abspath(path), wide, resume_from, baseline=fit.evaluator.config.base_config,
+        (; status, daily_reporting, objective=plan.objective, profile=abspath(path), wide, resume_from, baseline=fit.evaluator.config.base_config,
            control_values=first(plan.proposals),
            paired_parameter=plan.paired_parameter,
            paired_values=plan.paired_values,

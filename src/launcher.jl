@@ -265,6 +265,13 @@ end
 _checkpoint_scoring(evaluator::LauncherEvaluator) =
     (; smoothing_days=evaluator.smoothing_days, recent=evaluator.scoring)
 
+function _daily_reporting(evaluator::LauncherEvaluator)
+    project = TOML.parsefile(joinpath(evaluator.config.project_dir, "Project.toml"))
+    method = get(get(project, "mocossim", Dict()), "daily_reporting", nothing)
+    method in (nothing, "episodes-v1") || error("Unknown MocosSimLauncher daily reporting method: $method")
+    method
+end
+
 function _cancel_evaluations(evaluator::LauncherEvaluator)
     for process in values(evaluator.active_processes)
         try
@@ -345,7 +352,7 @@ end
 function score_daily(path::AbstractString, targets::Vector{MetricTarget}, horizon::Int;
                      smoothing_days::Int=7, expected_trajectories::Int=1,
                      report_dark_figure::Bool=false, scoring::ScoringOptions=ScoringOptions(),
-                     count_windows::Vector{CountWindow}=CountWindow[])
+                     count_windows::Vector{CountWindow}=CountWindow[], require_episodes::Bool=false)
     horizon > 0 && smoothing_days > 0 && expected_trajectories > 0 ||
         throw(ArgumentError("horizon, smoothing_days and expected_trajectories must be positive"))
     isempty(targets) && throw(ArgumentError("at least one metric is required"))
@@ -357,6 +364,11 @@ function score_daily(path::AbstractString, targets::Vector{MetricTarget}, horizo
     dark_figure = jldopen(path, "r") do file
         ids = sort!(filter(k -> tryparse(Int, k) !== nothing, collect(keys(file))); by=x -> parse(Int, x))
         ids == string.(1:expected_trajectories) || error("missing or unexpected trajectory groups")
+        if require_episodes
+            for id in ids
+                _check_episode_series(file[id], horizon)
+            end
+        end
         for target in targets
             stop = min(horizon, length(target.observed))
             days = Int[]
@@ -600,6 +612,10 @@ function _reported_household_attack_rate(report, daily_path, horizon, expected_t
 end
 
 function _score_launcher_output(evaluator::LauncherEvaluator, report, daily_path, horizon, values, seed; reused=false)
+    reporting = _daily_reporting(evaluator)
+    if reused && haskey(report, "daily_reporting") && report["daily_reporting"] != reporting
+        error("Cannot reuse a trajectory from a different daily reporting method")
+    end
     if evaluator.config.write_household_attack_rate
         report["household_attack_rate"] = _reported_household_attack_rate(report, daily_path, horizon,
             evaluator.config.num_trajectories; reused)
@@ -609,7 +625,9 @@ function _score_launcher_output(evaluator::LauncherEvaluator, report, daily_path
     result = score_daily(daily_path, evaluator.targets, horizon;
         smoothing_days=evaluator.smoothing_days,
         expected_trajectories=evaluator.config.num_trajectories,
-        report_dark_figure=true, scoring=evaluator.scoring, count_windows=windows)
+        report_dark_figure=true, scoring=evaluator.scoring, count_windows=windows,
+        require_episodes=reporting == "episodes-v1")
+    isnothing(reporting) || (report["daily_reporting"] = reporting)
     if policy !== nothing
         evaluator.checkpoint_counts[(horizon, seed, Dict{Symbol,Float64}(values))] = result.count_windows
         report["count_windows"] = Dict(name => [merge(w, c) for (w,c) in zip(windows, counts)]
