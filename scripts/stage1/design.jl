@@ -120,7 +120,7 @@ function hart_anchors(d)
     o = d.hart
     result = [(point=Float64[], params=copy(d.control))]
     pilot = copy(d.control)
-    function addpilot()
+    function addpilot(offsets=nothing)
         point = map(d.paths) do key
             lo, hi = d.bounds[key]
             x = pilot[Symbol(key)]
@@ -128,11 +128,21 @@ function hart_anchors(d)
             (x-lo)/(hi-lo)
         end
         pilot[Symbol(CLASS)] > pilot[Symbol(SCHOOL)] || error("Expected class > school")
-        for _ in d.curves
+        params = copy(pilot)
+        for curve in d.curves
             push!(point, 0.0)
-            append!(point, fill(0.5, length(d.ends)))
+            if curve == "infection_modulation" && !isnothing(offsets)
+                append!(point, 0.5 .+ offsets ./ (2*d.options["timing_offset"]))
+                for i in 1:8
+                    params[Symbol("$curve.params.interval_values[$i]")] += offsets[searchsortedfirst(d.ends,i)]
+                end
+            else
+                append!(point, fill(0.5, length(d.ends)))
+            end
         end
-        push!(result, (; point, params=copy(pilot)))
+        all(isapprox(params[k], v; atol=1e-12) for (k,v) in decode(d, point)) ||
+            error("Pilot timing would be clipped by the search constraints")
+        push!(result, (; point, params))
     end
     pilot[Symbol(HOUSEHOLD)] = o["household"]
     addpilot()
@@ -143,6 +153,16 @@ function hart_anchors(d)
     for scale in o["age_scales"]
         pilot[Symbol(AGE_COUPLING)] = d.control[Symbol(AGE_COUPLING)] * scale
         addpilot()
+    end
+    if haskey(o, "temporal_pair")
+        pair = o["temporal_pair"]
+        pilot[Symbol(AGE_COUPLING)] = d.control[Symbol(AGE_COUPLING)] * pair["age_scale"]
+        pilot[:mild_detection_prob] = d.control[:mild_detection_prob] * pair["detection_scale"]
+        addpilot(pair["infection_offsets"])
+        for key in (SCHOOL, CLASS)
+            pilot[Symbol(key)] = first(d.bounds[key])
+        end
+        addpilot(pair["infection_offsets"])
     end
     length(result) <= d.options["initial"] || error("Too many Hart pilots")
     allunique([row.params for row in result]) || error("Duplicate Hart pilots")

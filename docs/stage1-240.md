@@ -160,7 +160,11 @@ plus up to 10 repair tasks. The first seven points include the control,
 a household-only change, an additional mild detection change and four
 paired settings with the same lower school and class parameters. These
 last four use age coupling changes of 0%, +0.5%, +2% and +4% relative to
-the control. These fixed comparisons count toward the first 50 points.
+the control. Points 8 and 9 use the same +0.5% age correction, a 10%
+relative reduction in mild detection probability and the same offsets
+to the control's infection modulation. The only difference between the
+two points is the school/class pair, set first to 0.005/0.015 and then to
+the lower bounds 0/0.005. All nine points count toward the first 50.
 
 For further proposals, if both school and class decrease relative to the
 control, the search increases age coupling by up to 1.5% times the smaller

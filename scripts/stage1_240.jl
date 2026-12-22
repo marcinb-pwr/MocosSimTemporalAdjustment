@@ -45,8 +45,20 @@ function validate(profile)
         scales = p["hart"]["age_scales"]
         !isempty(scales) && first(scales) == 1 && allunique(scales) && issorted(scales) ||
             error("Expected age coupling pilots starting at scale 1")
-        p["initial"] >= 3 + length(scales) || error("Too many Hart pilots")
+        hart = p["hart"]
+        pair = get(hart, "temporal_pair", nothing)
+        p["initial"] >= 3 + length(scales) + (isnothing(pair) ? 0 : 2) ||
+            error("Too many Hart pilots")
         0 < p["hart"]["coupled_age_max_increase"] <= 1 || error("Invalid age coupling increase")
+        if !isnothing(pair)
+            offsets = pair["infection_offsets"]
+            "infection_modulation" in hart["curves"] && p["timing_offset"] > 0 &&
+                length(offsets) == length(hart["block_ends"]) &&
+                all(abs(x) <= p["timing_offset"] for x in offsets) ||
+                error("Invalid infection offsets for the paired timing pilots")
+            pair["age_scale"] in scales && pair["age_scale"] > 1 ||
+                error("Use a positive paired age correction from age_scales")
+        end
     end
 end
 

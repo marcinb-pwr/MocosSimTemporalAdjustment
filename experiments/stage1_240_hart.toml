@@ -27,6 +27,12 @@ age_scales = [1.0, 1.005, 1.02, 1.04]
 # drop in school and class. Fixed paired pilots above deliberately test more.
 coupled_age_max_increase = 0.015
 
+# Repeat the same timing adjustment at the pilot and lower school/class values.
+[search.hart.temporal_pair]
+age_scale = 1.005
+detection_scale = 0.90
+infection_offsets = [0.0, -0.035, 0.020, 0.010, 0.0]
+
 [slurm]
 max_workers = 100
 memory = "8G"

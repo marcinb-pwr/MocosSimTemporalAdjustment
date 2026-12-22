@@ -149,6 +149,17 @@ include(joinpath(@__DIR__, "..", "scripts", "stage1_240.jl"))
                 @test x.params[Symbol(S.CLASS)] == 0.015
                 @test all(isapprox(x.params[k],u) for (k,u) in S.decode(h,x.point))
             end
+            ix = 4 + length(options["age_scales"])
+            a, b = first_round[ix].params, first_round[ix+1].params
+            @test Set(k for k in keys(a) if a[k] != b[k]) == Set(Symbol.((S.SCHOOL, S.CLASS)))
+            @test b[Symbol(S.SCHOOL)] == 0.0 && b[Symbol(S.CLASS)] == 0.005
+            @test a[:mild_detection_prob] ≈ 0.137*0.90
+            @test a[Symbol(S.AGE_COUPLING)] ≈ 0.567*1.005
+            @test [a[Symbol("infection_modulation.params.interval_values[$i]")] for i in 1:8] ≈
+                [0.5,0.465,0.465,0.52,0.52,0.52,0.51,0.5]
+            bad = deepcopy(hart)
+            bad["search"]["hart"]["temporal_pair"]["infection_offsets"][1] = 0.5
+            @test_throws ErrorException S.validate(bad)
             archive = [(;x...,index=i,stats=Dict("objective"=>1/i)) for (i,x) in enumerate(first_round)]
             more = S.proposals(h,2,archive)
             @test length(more) == 25
